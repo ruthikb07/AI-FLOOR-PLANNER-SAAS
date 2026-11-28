@@ -45,6 +45,16 @@ it('rebuilds stiffness and dead load for deficient physical beams in a synthetic
     const result = await compareCoupledBeamDepths(building,parent,before,parentResultId,550,signal,'MIN_CONCRETE',350);
     expect(result.status,JSON.stringify(result.trials)).toBe('PRELIMINARY_GRAVITY_CANDIDATE');
     expect(result.trials.filter(trial=>trial.alternative!=='LONGITUDINAL_BARS')).toHaveLength(4);
+    const beam=snapshot.system.physicalModel.beams.find(item=>item.physicalMemberId===deficient[0]!.physicalMemberId)!;
+    const constrained=await compareCoupledBeamDepths(building,parent,before,parentResultId,550,signal,'MIN_CONCRETE',350,25,false,{
+      physicalMemberId:beam.physicalMemberId,minimumElevationMm:beam.topElevationMm-350,
+    });
+    const deep=constrained.trials.find(trial=>trial.alternative==='MAX_DEPTH')!;
+    expect(deep).toMatchObject({qualified:false,failedMembers:[],padChecksPassed:true,soffitCheck:{
+      passed:false,actualElevationMm:beam.topElevationMm-550,
+    }});
+    expect(constrained.status).toBe('PRELIMINARY_GRAVITY_CANDIDATE');
+    expect(constrained.trials[constrained.receipt!.trial.selectedIndex]?.soffitCheck?.passed).toBe(true);
     const rejected = await compareCoupledBeamDepths(building,parent,before,parentResultId,151,signal);
     expect(rejected.status).toBe('NO_QUALIFYING_GRAVITY_CANDIDATE');
     expect(rejected.receipt).toBeUndefined();
@@ -94,7 +104,7 @@ it.each(['longitudinal','links','column','combined'])('rechecks deficient %s rei
     const signal=new AbortController().signal;
     const before=await solveReviewedGravity(parent,evaluationId,signal);
     const id=await saveCoupledReceipt(evaluationId,before);
-    const result=await compareCoupledBeamDepths(building,parent,before,id,350,signal);
+    const result=await compareCoupledBeamDepths(building,parent,before,id,350,signal,'MIN_CONCRETE',400,kind==='links' ? 50 : 25,true);
     expect(result.status,JSON.stringify(result.trials)).toBe('PRELIMINARY_GRAVITY_CANDIDATE');
     const trial=result.trials[result.receipt!.trial.selectedIndex]!;
     expect(trial.alternative).toBe(kind==='combined' ? 'COORDINATED_REINFORCEMENT' : kind==='column' ? 'COLUMN_PERIMETER_CAGE' : kind==='links' ? 'TRANSVERSE_LINKS' : 'LONGITUDINAL_BARS');
@@ -105,6 +115,8 @@ it.each(['longitudinal','links','column','combined'])('rechecks deficient %s rei
       expect(trial.changes.some(change=>change.reinforcement?.providedLinkSpacingMm)).toBe(true);
       expect(result.trials.filter(candidate=>candidate.qualified)).toHaveLength(1);
     }
+    expect(result.trials.every(candidate=>candidate.addedBeamVolumeM3===0)).toBe(true);
+    expect(result.receipt!.trial.preserveDimensions).toBe(true);
     expect(trial.addedBeamVolumeM3).toBe(0);
     expect(trial.changes.every(c=>c.trialDepthMm===c.previousDepthMm && c.previousWidthMm===c.trialWidthMm)).toBe(true);
     const revised=result.receipt!.frameDesign;
@@ -132,7 +144,11 @@ it.each(['longitudinal','links','column','combined'])('rechecks deficient %s rei
         continue;
       }
       const beam=revised.beams.find(b=>b.physicalMemberId===change.physicalMemberId)!;
-      if(change.reinforcement?.providedLinkSpacingMm) expect(beam.stirrups.spacingMidZoneMm).toBeLessThan(450);
+      if(change.reinforcement?.providedLinkSpacingMm) {
+        expect(beam.stirrups.spacingMidZoneMm).toBeLessThan(450);
+        expect(beam.stirrups.spacingMidZoneMm % (kind==='links' ? 50 : 25)).toBe(0);
+        expect(beam.stirrups.spacingMidZoneMm).toBeLessThanOrEqual(beam.maxUniformLinkSpacingMm!);
+      }
       expect(beam.status).toBe('PASSED');
       expect(beam.barLayout?.top.length).toBe(change.reinforcement?.barCount);
       expect(beam.topBarsSupport.barDiaMm).toBe(change.reinforcement?.barDiaMm);

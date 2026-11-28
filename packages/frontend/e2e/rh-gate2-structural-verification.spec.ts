@@ -19,6 +19,7 @@ for (const scenario of ['sections','longitudinal','links','column','combined'] a
   const previousStore = process.env.RH_LOCAL_PROJECTS_DIR;
   process.env.RH_LOCAL_PROJECTS_DIR=store;
   let parentId:string;
+  let soffitLimit:{physicalMemberId:string;minimumElevationMm:number} | undefined;
   try {
     const {StructuralAnalysisEngine} = await import('../../backend/src/services/structural-analysis-engine.js');
     const {saveEvaluation} = await import('../../backend/src/services/structural-evaluation-store.js');
@@ -28,6 +29,11 @@ for (const scenario of ['sections','longitudinal','links','column','combined'] a
     const rebarOverrides=benchmark?.beforeOverrides;
     const snapshot = await new StructuralAnalysisEngine().analyzeReviewedBuilding(building,verification.inputs,{
       synthesisOptions:{sectionOverrides,rebarOverrides}});
+    if(!fixed){
+      const id=Object.keys(sectionOverrides)[0]!;
+      const beam=snapshot.system.physicalModel.beams.find(item=>item.physicalMemberId===id)!;
+      soffitLimit={physicalMemberId:id,minimumElevationMm:beam.topElevationMm-350};
+    }
     parentId = await saveEvaluation({snapshot,inputs:verification.inputs,name:building.name,rebarOverrides,analysisOptions:{sectionOverrides}});
   } finally {
     if (previousStore===undefined) delete process.env.RH_LOCAL_PROJECTS_DIR;
@@ -48,15 +54,25 @@ for (const scenario of ['sections','longitudinal','links','column','combined'] a
   await page.getByText('Open a saved coupled evaluation',{exact:true}).click();
   await page.getByLabel('Evaluation ID / result ID').fill(parentId+'/'+parent.resultId);
   await page.getByRole('button',{name:'Open coupled evaluation'}).click();
-  await page.getByLabel('Maximum permitted beam depth').fill(fixed?'350':'550');
-  if (!fixed) await page.getByLabel('Maximum permitted beam width').fill('350');
+  if(fixed) await page.getByLabel('Preserve beam and column dimensions').check();
+  else await page.getByLabel('Maximum permitted beam depth').fill('550');
+  if(scenario==='links') await page.getByLabel('Link spacing increment').fill('50');
+  if (soffitLimit) {
+    await page.getByLabel('Maximum permitted beam width').fill('350');
+    await page.getByLabel('Beam with reviewed soffit limit').selectOption(soffitLimit.physicalMemberId);
+    await page.getByLabel('Minimum soffit elevation').fill(String(soffitLimit.minimumElevationMm));
+  }
   const optimized = page.waitForResponse(response=>response.url().endsWith('/structural/optimize'));
   await page.getByRole('button',{name:'Reanalyze frame candidates'}).click();
   const response = await optimized;
   expect(response.ok()).toBe(true);
   const result = await response.json();
+  if(fixed) expect(result.receipt.trial).toMatchObject({preserveDimensions:true,linkSpacingIncrementMm:scenario==='links' ? 50 : 25});
   if(fixed) expect(result.trials[result.receipt.trial.selectedIndex]).toMatchObject({alternative:{longitudinal:'LONGITUDINAL_BARS',links:'TRANSVERSE_LINKS',column:'COLUMN_PERIMETER_CAGE',combined:'COORDINATED_REINFORCEMENT'}[scenario],addedBeamVolumeM3:0,qualified:true});
-  else expect(result.trials.filter((item:{qualified:boolean})=>item.qualified)).toHaveLength(3);
+  else {
+    await expect(page.getByText('Trials below the reviewed soffit limit')).toBeVisible();
+    expect(result.trials.filter((item:{qualified:boolean})=>item.qualified)).toHaveLength(2);
+  }
   if(scenario==='links' || scenario==='combined') await expect(page.getByText(/links at \d+ mm/).first()).toBeVisible();
   await page.getByRole('button',{name:'Select revised gravity evaluation'}).click();
   await expect(page.getByTestId('coupled-analysis-panel')).toContainText(result.receipt.resultId);

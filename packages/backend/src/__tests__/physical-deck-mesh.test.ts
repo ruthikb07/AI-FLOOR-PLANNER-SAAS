@@ -1,3 +1,4 @@
+import {readEvaluation,saveEvaluation} from '../services/structural-evaluation-store.js';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -179,12 +180,45 @@ it('checks a shared plate edge against the saved frame and rejects a coincident 
     const reviewed = await post('analyze',{building,reviewedInputs:fixtureInputs});
     const qualified = await reviewed.json() as { evaluationId:string; error?:unknown; snapshot:StructuralEvaluationSummary };
     expect(reviewed.status,JSON.stringify(qualified.error)).toBe(200);
+    // A backend-only request has no renderer, scene, floor group or camera.
+    const system=qualified.snapshot.system;
+    expect(system.storeys.map(storey=>[storey.id,storey.elevationMm])).toEqual([['stilt',0],['upper',3100]]);
+    expect([...new Set(system.physicalModel.beams.filter(beam=>beam.floorId==='upper').map(beam=>beam.topElevationMm))]).toEqual([5900]);
+    const lowerColumns=system.physicalModel.columns.filter(column=>column.topElevationMm===3100);
+    const upperColumns=system.physicalModel.columns.filter(column=>column.baseElevationMm===3100);
+    expect(lowerColumns).toHaveLength(4);
+    expect(upperColumns).toHaveLength(4);
+    const sharedNodes=lowerColumns.map(column=>column.endAnalyticalNodeIndex).sort((a,b)=>a-b);
+    expect(upperColumns.map(column=>column.startAnalyticalNodeIndex).sort((a,b)=>a-b)).toEqual(sharedNodes);
+    for(const nodeIndex of sharedNodes) expect(system.nodes[nodeIndex]!.positionM[2]).toBeCloseTo(3.1,12);
+    const deckBeams=system.physicalModel.beams.filter(beam=>beam.floorId==='stilt');
+    expect(deckBeams.length).toBeGreaterThan(0);
+    for(const beam of deckBeams){
+      expect(beam.topElevationMm).toBe(3100);
+      expect(sharedNodes).toContain(beam.startAnalyticalNodeIndex);
+      expect(sharedNodes).toContain(beam.endAnalyticalNodeIndex);
+    }
+    const changedBuilding={...building,floors:building.floors.map(floor=>floor.id==='upper' ? {...floor,elevationMm:3200} : floor)};
+    const changedHash=canonicalBuildingHash(changedBuilding as unknown as import('@ai-floor-planner/core').Building);
+    const shiftedReview=await post('analyze',{building:changedBuilding,reviewedInputs:{...fixtureInputs,
+      rectangularDeckReviews:rectangularDeckReviews.map(review=>({...review,architectureSha256:changedHash})),
+    }});
+    expect(shiftedReview.status).toBe(422);
     const coupled = await post('coupled-gravity',{evaluationId:qualified.evaluationId,architectureSha256:digest});
     const assessed = await coupled.json() as {error?:unknown;resultId:string;envelope:AnalyticalSolveEnvelope;
       foundation:{status:string;reason?:string;footings:{serviceLoadPKn:number;factoredLoadPuKn:number}[]};
       frameDesign:{status:string;reason?:string;beams:StructuralEvaluationSummary['rccDesign']['beams'];columns:StructuralEvaluationSummary['rccDesign']['columns']};
       slabLoadLedger:{forceKn:Record<string,number>;bearingTransfer:Record<string,{verticalResidualKn:number;momentResidualKnM:number[];minimumBearingReactionKn:number;requiresHoldDown:boolean}>}[]};
     expect(coupled.status,JSON.stringify(assessed.error)).toBe(200);
+    const reviewedEvaluation=await readEvaluation(qualified.evaluationId);
+    expect(reviewedEvaluation).toBeDefined();
+    const reviewedSnapshot=reviewedEvaluation!.snapshot;
+    const legacyId=await saveEvaluation({...reviewedEvaluation!,snapshot:{...reviewedSnapshot,loadTakeoff:{
+      ...reviewedSnapshot.loadTakeoff,loadSourceAudit:reviewedSnapshot.loadTakeoff.loadSourceAudit?.filter(source=>source.category!=='SLAB_PANEL'),
+    }}});
+    const legacyResponse=await post('coupled-gravity',{evaluationId:legacyId,architectureSha256:digest});
+    expect(legacyResponse.status).toBe(200);
+    expect((await legacyResponse.json() as typeof assessed).slabLoadLedger).toEqual(assessed.slabLoadLedger);
     expect(assessed.slabLoadLedger.map((item:{forceKn:unknown})=>item.forceKn)).toEqual([
       {DL:40,SDL:10,LL:30},{DL:40,SDL:10,LL:15}]);
     for (const slab of assessed.slabLoadLedger) {

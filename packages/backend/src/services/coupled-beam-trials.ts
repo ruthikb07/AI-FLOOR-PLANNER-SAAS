@@ -6,11 +6,19 @@ import { saveCoupledReceipt,saveEvaluation,type SavedEvaluation } from './struct
 
 export type BeamTrialObjective = 'MIN_CONCRETE' | 'MIN_FRAME_STEEL';
 
+export interface BeamSoffitLimit {
+  readonly physicalMemberId:string;
+  readonly minimumElevationMm:number;
+}
+
 type GravityReceipt = Awaited<ReturnType<typeof solveReviewedGravity>>;
 
 /** Trial sizes change physical beam depths. Each trial rebuilds self-weight, plate bearings, frame stiffness and footing reactions. */
 export async function compareCoupledBeamDepths(building:Building,parent:SavedEvaluation,original:GravityReceipt,
-  originalResultId:string,maxDepthMm:number,signal:AbortSignal,objective:BeamTrialObjective='MIN_CONCRETE',maxWidthMm?:number) {
+  originalResultId:string,maxDepthMm:number,signal:AbortSignal,objective:BeamTrialObjective='MIN_CONCRETE',maxWidthMm?:number,linkSpacingIncrementMm=25,preserveDimensions=false,soffitLimit?:BeamSoffitLimit) {
+  if (!Number.isSafeInteger(linkSpacingIncrementMm) || linkSpacingIncrementMm < 1 || linkSpacingIncrementMm > 100) {
+    throw new CoupledScopeError('COUPLED_TRIAL_INPUT','Link spacing increment must be a whole number from 1 to 100 mm.');
+  }
   const system = parent.snapshot.system;
   if (canonicalBuildingHash(building)!==system.sourceArchitecturalSha256 || parent.regeneration ||
       parent.analysisOptions.mode || original.frameDesign.status!=='PRELIMINARY_COUPLED_FRAME_CANDIDATES' ||
@@ -19,8 +27,12 @@ export async function compareCoupledBeamDepths(building:Building,parent:SavedEva
   }
   const failed = original.frameDesign.beams.filter(member=>member.status==='FAILED');
   const failedColumns=original.frameDesign.columns.filter(member=>member.status==='FAILED');
-  if ((!failed.length && !failedColumns.length) || failed.some(member=>maxDepthMm<member.depthMm)) {
+  if ((!failed.length && !failedColumns.length) || (!preserveDimensions && failed.some(member=>maxDepthMm<member.depthMm))) {
     throw new CoupledScopeError('COUPLED_TRIAL_RANGE','The reviewed envelope must accommodate the existing beam depth.');
+  }
+  if (soffitLimit && (!Number.isFinite(soffitLimit.minimumElevationMm) ||
+      !system.physicalModel.beams.some(beam=>beam.physicalMemberId===soffitLimit.physicalMemberId))) {
+    throw new CoupledScopeError('COUPLED_TRIAL_INPUT','A soffit limit requires a registered physical beam and a finite elevation.');
   }
   const failedById = new Map(failed.map(member=>[member.physicalMemberId,member]));
   const engine = new StructuralAnalysisEngine();
@@ -42,12 +54,13 @@ export async function compareCoupledBeamDepths(building:Building,parent:SavedEva
     return true;
   });
   const canTryBars=barOptions.length>0 && barOptions.every(Boolean);
+  const roundedLinkSpacing = (limit:number) => Math.floor(limit/linkSpacingIncrementMm)*linkSpacingIncrementMm;
   const revisedLinks:Record<string,RebarOverrideSpec>={...parent.rebarOverrides};
   const canTryLinks=failed.length>0 && failed.every(member=>{
     const provided=parent.rebarOverrides?.[member.physicalMemberId]?.providedLinkSpacingMm;
     if (!provided || member.nominalShearStressMPa>member.maxShearLimitTauCMaxMPa ||
         !member.maxUniformLinkSpacingMm || member.ruleChecks.some(rule=>rule.status==='FAILED' && rule.ruleId!=='IS456-BEAM-SHEAR-TORSION')) return false;
-    const spacing=Math.floor(member.maxUniformLinkSpacingMm);
+    const spacing=roundedLinkSpacing(member.maxUniformLinkSpacingMm);
     if (spacing>=provided || spacing<=member.stirrups.barDiaMm) return false;
     revisedLinks[member.physicalMemberId]={...revisedLinks[member.physicalMemberId],providedLinkSpacingMm:spacing};
     return true;
@@ -64,7 +77,7 @@ export async function compareCoupledBeamDepths(building:Building,parent:SavedEva
       coordinated[id]={...coordinated[id],...reinforcement[id]};
       coordinatedMethods.add('BEAM_BARS');
     }
-    const spacing=member.maxUniformLinkSpacingMm && Math.floor(member.maxUniformLinkSpacingMm);
+    const spacing=member.maxUniformLinkSpacingMm && roundedLinkSpacing(member.maxUniformLinkSpacingMm);
     if (failedRules.some(rule=>rule.ruleId==='IS456-BEAM-SHEAR-TORSION') && spacing &&
         member.nominalShearStressMPa<=member.maxShearLimitTauCMaxMPa && spacing>member.stirrups.barDiaMm &&
         spacing<(parent.rebarOverrides?.[id]?.providedLinkSpacingMm ?? 0)) {
@@ -72,9 +85,9 @@ export async function compareCoupledBeamDepths(building:Building,parent:SavedEva
       coordinatedMethods.add('BEAM_LINKS');
     }
   }
-  const alternatives = failed.length ? ['MID_DEPTH','MAX_DEPTH'] : [];
+  const alternatives = failed.length && !preserveDimensions ? ['MID_DEPTH','MAX_DEPTH'] : [];
   if(failedColumns.some(column=>parent.rebarOverrides?.[column.physicalMemberId])) alternatives.push('COLUMN_PERIMETER_CAGE');
-  if (failed.length && maxWidthMm && failed.every(member=>maxWidthMm>=member.widthMm)) alternatives.push('WIDER_WEB','WIDER_AND_DEEPER');
+  if (!preserveDimensions && failed.length && maxWidthMm && failed.every(member=>maxWidthMm>=member.widthMm)) alternatives.push('WIDER_WEB','WIDER_AND_DEEPER');
   if (canTryBars) alternatives.unshift('LONGITUDINAL_BARS');
   if (canTryLinks) alternatives.unshift('TRANSVERSE_LINKS');
   if(coordinatedMethods.size>1) alternatives.push('COORDINATED_REINFORCEMENT');
@@ -134,7 +147,13 @@ export async function compareCoupledBeamDepths(building:Building,parent:SavedEva
           slabThicknessMm:panel.deckReview!.thicknessMm,status:'MISSING_BEARING_DETAIL' as const,
         }));
     });
-    const qualified = bearingGeometryReviews.length===0 && compressionOnly && members.length===system.memberMetadata.length &&
+    const constrainedBeam = soffitLimit && snapshot.system.physicalModel.beams.find(beam=>beam.physicalMemberId===soffitLimit.physicalMemberId);
+    const actualSoffitMm = constrainedBeam && constrainedBeam.topElevationMm-constrainedBeam.depthMm;
+    const soffitCheck = soffitLimit && {
+      ...soffitLimit,actualElevationMm:actualSoffitMm ?? null,
+      passed:actualSoffitMm!==undefined && actualSoffitMm>=soffitLimit.minimumElevationMm,
+    };
+    const qualified = (!soffitCheck || soffitCheck.passed) && bearingGeometryReviews.length===0 && compressionOnly && members.length===system.memberMetadata.length &&
       members.every(member=>member.status==='PASSED' && Number.isFinite(member.maxUtilization) && member.maxUtilization<=1) &&
       changes.every(change=>members.some(member=>member.physicalMemberId===change.physicalMemberId && member.depthMm===change.trialDepthMm && member.widthMm===change.trialWidthMm)) &&
       pads.status==='PRELIMINARY_GRAVITY_PAD_CHECK' && pads.checksPassed;
@@ -143,7 +162,7 @@ export async function compareCoupledBeamDepths(building:Building,parent:SavedEva
       return sum+span*(change.trialWidthMm*change.trialDepthMm-change.previousWidthMm*change.previousDepthMm)/1e9;
     },0);
     const frameSteelKg = frame.status==='PRELIMINARY_COUPLED_FRAME_CANDIDATES' ? frame.schedule.quantities.massReconciliationAudit.totalCutSteelMassKg : null;
-    trials.push({alternative,bearingGeometryReviews,addedBeamVolumeM3,frameSteelKg,changes,qualified,peakFrameUtilization:members.length ? Math.max(...members.map(member=>member.maxUtilization)) : null,
+    trials.push({alternative,soffitCheck,bearingGeometryReviews,addedBeamVolumeM3,frameSteelKg,changes,qualified,peakFrameUtilization:members.length ? Math.max(...members.map(member=>member.maxUtilization)) : null,
       failedMembers:members.filter(member=>member.status!=='PASSED').map(member=>({id:member.physicalMemberId,checks:member.ruleChecks.filter(check=>check.status!=='PASSED').map(check=>check.ruleId)})),
       failedPadChecks:pads.status==='PRELIMINARY_GRAVITY_PAD_CHECK' ? pads.footings.flatMap(f=>f.ruleChecks.filter(r=>r.status==='FAILED').map(r=>({id:f.footingId,rule:r.ruleId}))) : [],
       padChecksPassed:pads.status==='PRELIMINARY_GRAVITY_PAD_CHECK' && pads.checksPassed,foundationStatus:pads.status,compressionOnly});
@@ -155,7 +174,7 @@ export async function compareCoupledBeamDepths(building:Building,parent:SavedEva
     signal.throwIfAborted();
     const evaluationId = await saveEvaluation(best.revised);
     const receipt = {...best.evaluated,evaluationId,trial:{parentEvaluationId:original.evaluationId,parentResultId:originalResultId,
-      objective,trials,selectedIndex:best.index,scope:'PRELIMINARY_GRAVITY_FRAME_AND_PADS',changes:trials[best.index]!.changes}};
+      objective,linkSpacingIncrementMm,preserveDimensions,trials,selectedIndex:best.index,scope:'PRELIMINARY_GRAVITY_FRAME_AND_PADS',changes:trials[best.index]!.changes}};
     const resultId = await saveCoupledReceipt(evaluationId,receipt);
     return {status:'PRELIMINARY_GRAVITY_CANDIDATE',trials,receipt:{...receipt,resultId}};
   }

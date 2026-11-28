@@ -386,16 +386,23 @@ export async function handleStructuralRoute(
         if (validateBuildingSchema(body.building).length || typeof body.maxDepthMm !== 'number' ||
             !Number.isSafeInteger(body.maxDepthMm) || body.maxDepthMm<=0 ||
             (body.maxWidthMm!==undefined && (typeof body.maxWidthMm!=='number' || !Number.isSafeInteger(body.maxWidthMm) || body.maxWidthMm<=0)) ||
+            (body.preserveDimensions!==undefined && typeof body.preserveDimensions!=='boolean') ||
+            (body.linkSpacingIncrementMm!==undefined && typeof body.linkSpacingIncrementMm!=='number') ||
             (body.objective!==undefined && body.objective!=='MIN_CONCRETE' && body.objective!=='MIN_FRAME_STEEL')) {
           throw new CoupledScopeError('COUPLED_TRIAL_INPUT','Supply the source building and a positive maximum beam depth in millimetres.');
         }
+        const limit = body.soffitLimit;
+        if (limit !== undefined && (!isRecord(limit) || typeof limit.physicalMemberId !== 'string' || typeof limit.minimumElevationMm !== 'number')) {
+          throw new CoupledScopeError('COUPLED_TRIAL_INPUT','Supply a physical beam and its minimum soffit elevation.');
+        }
+        const soffitLimit = limit && {physicalMemberId:limit.physicalMemberId as string,minimumElevationMm:limit.minimumElevationMm as number};
         const controller = new AbortController();
         const cancel = ()=>controller.abort();
         response.once('close',cancel);
         try {
           const result = await compareCoupledBeamDepths(body.building as Building,parent,
             {...receipt,evaluationId:body.evaluationId} as Awaited<ReturnType<typeof solveReviewedGravity>>,
-            body.resultId,body.maxDepthMm,controller.signal,body.objective,body.maxWidthMm);
+            body.resultId,body.maxDepthMm,controller.signal,body.objective,body.maxWidthMm,body.linkSpacingIncrementMm,body.preserveDimensions,soffitLimit);
           if (!controller.signal.aborted) sendJson(response,200,result);
         } finally { response.off('close',cancel); }
       } else if (action === 'case') {

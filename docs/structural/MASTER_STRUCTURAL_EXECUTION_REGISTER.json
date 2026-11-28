@@ -17,6 +17,19 @@
     "references": ["https://www.services.bis.gov.in/tmp/SR456.pdf", "https://services.bis.gov.in/tmp/CED19013804_03062024_1.pdf", "https://archive.nptel.ac.in/content/storage2/courses/105105104/pdf/m6l14.pdf"],
     "limits": "The spacing assumption uses the existing 25 mm clear-distance model. The bearing depth screen is a method applicability check. Automatic asymmetric face designs still use an assumed centroid. Uniform provided-link spacing can be reduced for deficient shear detailing. A deficient rectangular column perimeter arrangement can be refitted using the existing analytical capacity provider. Anchorage, joint congestion, variable aggregate sizes, seismic qualification, independent tie-leg search and professional review remain open."
   },
+  "preliminaryV1Closure": {
+    "baselineCommit": "530406ee231bc9478228f0c90176f0ad586eec71",
+    "status": "PARTIAL",
+    "scope": "Coupled rectangular deck gravity frame and preliminary pad checks",
+    "linkSpacing": "The candidate search floors the calculated uniform spacing limit to the user-selected increment, 25 mm by default. Existing concrete shear limits and full candidate checks still govern.",
+    "fixedDimensions": "The preserve-dimensions option omits section changes and runs the reviewed reinforcement alternatives through the coupled solver.",
+    "spaceConstraint": "A supplied minimum soffit elevation is applied to a registered physical beam using its actual top elevation and candidate depth. The synthetic regression rejects the structurally adequate 550 mm trial and permits a 350 mm trial. The screen covers the selected beam and supplied limit.",
+    "coupledDeckPressures": "The coupled solver derives reviewed deck self-weight, finish and live pressure from canonical thickness and engineering inputs using the shared slab-load method. A saved conventional transfer ledger is no longer needed to recover these pressures. Legacy receipts without slab audit entries are exercised through HTTP.",
+    "headlessEngineering": "Backend HTTP regressions run with no frontend or WebGL renderer. The two-storey fixture checks canonical elevations 0 and 3100 mm, roof beams at 5900 mm, shared column splice and beam joint node indices at 3100 mm, and rejection of a review after a canonical elevation change. The headless workflow also exercises coupled equilibrium, independent shortening, member checks, pad reactions and the BBS.",
+    "visualMilestone": "The renderer applies exploded offsets only to scene groups. The reported visible floor gap has no archived building revision and view state in this checkpoint, so its cause remains unclassified.",
+    "fiberReuse": "Reuse an axis result from the existing contour only when its angle exactly matches the axis. Signed axial demands and contour sampling are preserved. The 300-second cold Windows gate remains open pending timing evidence.",
+    "remaining": "Independent top and bottom design, hook and anchorage fit, 3D joint clash and confinement, automatic room and stair clearance, wider transverse candidate search, additional revision-bound drawing and BIM outputs, and actual project engineering approval."
+  },
   "selectedCoupledResultCheckpoint": {
     "status": "PARTIAL",
     "verified": "The synthetic two-storey production Chromium workflow reopened the same coupled result after leaving Structural CAD, graphed local shear, exposed nodal displacement selection, disabled conventional drawing preview and compared downloaded JSON with the server-held receipt. Three physical-deck HTTP regressions and four CAD workspace tests passed.",

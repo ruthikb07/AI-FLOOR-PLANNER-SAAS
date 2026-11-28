@@ -1,4 +1,4 @@
-import { assembleLoadedAnalyticalFrameModel,getSharedPythonStructuralWorker,type AnalyticalSolveEnvelope,type PythonWorkerResponseBase } from '@ai-floor-planner/structural-engine';
+import { assembleLoadedAnalyticalFrameModel,slabGravityPressures,getSharedPythonStructuralWorker,type AnalyticalSolveEnvelope,type PythonWorkerResponseBase } from '@ai-floor-planner/structural-engine';
 import { coupledDesignBlocker,checkCoupledGravityFoundations } from './coupled-foundation.js';
 import { coupledFrameCandidates,type CoupledFrameRegistry } from './coupled-frame-design.js';
 import type { SavedEvaluation } from './structural-evaluation-store.js';
@@ -34,14 +34,15 @@ export async function solveReviewedGravity(saved:SavedEvaluation,evaluationId:st
   }
   const decks = panels.map(panel => {
     const review = panel.deckReview!;
-    const source = saved.snapshot.loadTakeoff.loadSourceAudit?.find(item=>item.sourceId===panel.id && item.category==='SLAB_PANEL');
-    const forces = source?.gravityTransfer?.forceByCaseKn;
-    if (!forces || !panel.boundsMm || !panel.supportingBeamElementIndices.length || !panel.areaM2 ||
-        !['DL','SDL','LL'].every(id=>Number.isFinite(forces[id]) && forces[id]! >= 0)) throw new Error('Missing reviewed deck pressure ledger.');
+    const pressures=slabGravityPressures(review.thicknessMm,gravityInputs.floorFinishKnM2,review.uniformLiveLoadKnM2);
+    if (!panel.boundsMm || !panel.supportingBeamElementIndices.length || !(panel.areaM2 > 0) ||
+        Object.values(pressures).some(value=>!Number.isFinite(value) || value<0)) {
+      throw new CoupledScopeError('COUPLED_DECK_LOADS','The reviewed deck requires valid geometry, bearing elements and finite nonnegative pressures.');
+    }
     return {id:panel.id,boundsMm:panel.boundsMm,topMm:review.structuralTopMm,thicknessMm:review.thicknessMm,
       reference:review.reference,elasticityKPa:system.elements[panel.supportingBeamElementIndices[0]!]!.section.elasticityKPa,
       supportingBeamElementIndices:panel.supportingBeamElementIndices,
-      pressures:Object.fromEntries(['DL','SDL','LL'].map(id=>[id,forces[id]!/panel.areaM2]))};
+      pressures};
   });
   const solved = await getSharedPythonStructuralWorker().request<PythonWorkerResponseBase & {
     envelope?:AnalyticalSolveEnvelope; slabLoadLedger?:unknown; frameRegistry?:CoupledFrameRegistry;

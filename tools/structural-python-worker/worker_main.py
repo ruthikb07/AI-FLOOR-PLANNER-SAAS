@@ -1396,9 +1396,16 @@ def _biaxial_contour(section_key, axial_kn, point_count):
 def _compute_biaxial_contour(section_key, axial_kn, point_count):
     section, _ = _build_section(*section_key)
     axial_n = axial_kn * 1000.0
-    ux = section.ultimate_bending_capacity(theta=0.0, n=axial_n)
-    uy = section.ultimate_bending_capacity(theta=math.pi / 2.0, n=axial_n)
     diagram = section.biaxial_bending_diagram(n=axial_n, n_points=point_count, progress_bar=False)
+    # Reuse exact axis solutions already present in the contour. A numerical
+    # tolerance here would change the requested axis, so fall back on a miss.
+    axis_results = {result.theta: result for result in diagram.results}
+    ux = axis_results.get(0.0)
+    if ux is None:
+        ux = section.ultimate_bending_capacity(theta=0.0, n=axial_n)
+    uy = axis_results.get(math.pi / 2.0)
+    if uy is None:
+        uy = section.ultimate_bending_capacity(theta=math.pi / 2.0, n=axial_n)
     mx, my = diagram.get_results_lists()
     return (abs(float(ux.m_x)) / 1e6, abs(float(uy.m_y)) / 1e6,
             [float(v) / 1e6 for v in mx], [float(v) / 1e6 for v in my])

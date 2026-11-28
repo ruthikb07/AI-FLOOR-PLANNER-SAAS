@@ -104,6 +104,11 @@ export function SelectedGravityResult({receipt,building,onSelect}:{receipt:Gravi
   const [objective,setObjective] = useState('MIN_CONCRETE');
   const [depthLimit,setDepthLimit] = useState('');
   const [trialBusy,setTrialBusy] = useState(false);
+  const [linkSpacingIncrement,setLinkSpacingIncrement] = useState('25');
+  const [preserveDimensions,setPreserveDimensions] = useState(false);
+  const [soffitBeamId,setSoffitBeamId] = useState('');
+  const [soffitElevation,setSoffitElevation] = useState('');
+  const [soffitIssues,setSoffitIssues] = useState<string[]>([]);
   const [bearingIssues,setBearingIssues] = useState<string[]>([]);
   const [trialStatus,setTrialStatus] = useState('');
   const [candidate,setCandidate] = useState<GravityReceipt>();
@@ -113,11 +118,11 @@ export function SelectedGravityResult({receipt,building,onSelect}:{receipt:Gravi
     trialController.current?.abort();
     const controller = new AbortController();
     trialController.current=controller;
-    setCandidate(undefined); setBearingIssues([]); setTrialStatus(''); setTrialBusy(true);
+    setCandidate(undefined); setBearingIssues([]); setSoffitIssues([]); setTrialStatus(''); setTrialBusy(true);
     try {
       const response = await fetch('/api/v1/structural/optimize',{method:'POST',signal:controller.signal,
         headers:{'Content-Type':'application/json'},body:JSON.stringify({selection:gravitySelection(projectId,receipt),
-          mode:'COUPLED_BEAM_DEPTH_TRIAL',building,objective,maxWidthMm:widthLimit ? Number(widthLimit) : undefined,maxDepthMm:Number(depthLimit)})});
+          mode:'COUPLED_BEAM_DEPTH_TRIAL',building,objective,preserveDimensions,soffitLimit:soffitBeamId ? {physicalMemberId:soffitBeamId,minimumElevationMm:Number(soffitElevation)} : undefined,linkSpacingIncrementMm:Number(linkSpacingIncrement),maxWidthMm:widthLimit ? Number(widthLimit) : undefined,maxDepthMm:preserveDimensions ? 1 : Number(depthLimit)})});
       const data = await response.json();
       if (!response.ok) throw new Error(data.error?.message ?? 'Coupled trial failed.');
       if (!controller.signal.aborted) {
@@ -125,6 +130,12 @@ export function SelectedGravityResult({receipt,building,onSelect}:{receipt:Gravi
         for (const trial of data.trials ?? []) for (const issue of trial.bearingGeometryReviews ?? [])
           issues.add(`${issue.physicalMemberId} at ${issue.panelId}: ${issue.beamDepthMm} mm beam, ${issue.slabThicknessMm} mm slab. A bearing detail is required.`);
         setBearingIssues([...issues]);
+        const clearanceFailures:string[]=[];
+        for(const trial of data.trials ?? []){
+          const check=trial.soffitCheck;
+          if(check && !check.passed) clearanceFailures.push(`${trial.alternative}: ${check.physicalMemberId}, soffit ${check.actualElevationMm ?? 'unavailable'} mm, minimum ${check.minimumElevationMm} mm.`);
+        }
+        setSoffitIssues(clearanceFailures);
         setCandidate(data.receipt);
         setTrialStatus(data.receipt ? 'A revised gravity frame and pad candidate is available for review.' : 'No trial satisfied the gravity frame and pad checks.');
       }
@@ -210,15 +221,28 @@ export function SelectedGravityResult({receipt,building,onSelect}:{receipt:Gravi
         [...receipt.frameDesign.beams,...receipt.frameDesign.columns].some(member=>member.status==='FAILED') && receipt.foundation?.status==='PRELIMINARY_GRAVITY_PAD_CHECK' &&
         <section><h4>Frame reinforcement and section trials</h4>
           <label>Maximum permitted beam depth (mm) <input type="number" min="1" value={depthLimit}
-            onChange={event=>{setDepthLimit(event.target.value);setCandidate(undefined);}} disabled={trialBusy}/></label>
+            onChange={event=>{setDepthLimit(event.target.value);setCandidate(undefined);}} disabled={trialBusy || preserveDimensions}/></label>
           <label>Maximum permitted beam width (mm, optional) <input type="number" min="1" value={widthLimit}
-            disabled={trialBusy} onChange={event=>{setWidthLimit(event.target.value);setCandidate(undefined);}}/></label>
+            disabled={trialBusy || preserveDimensions} onChange={event=>{setWidthLimit(event.target.value);setCandidate(undefined);}}/></label>
+          <label><input type="checkbox" checked={preserveDimensions} disabled={trialBusy}
+            onChange={event=>{setPreserveDimensions(event.target.checked);setCandidate(undefined);}}/> Preserve beam and column dimensions</label>
+          <label>Link spacing increment (mm) <input type="number" min="1" max="100" step="1" value={linkSpacingIncrement}
+            disabled={trialBusy} onChange={event=>{setLinkSpacingIncrement(event.target.value);setCandidate(undefined);}}/></label>
+          <label>Beam with reviewed soffit limit <select value={soffitBeamId} disabled={trialBusy}
+            onChange={event=>{setSoffitBeamId(event.target.value);setCandidate(undefined);}}>
+            <option value="">No limit supplied</option>
+            {receipt.frameDesign.beams.map(beam=><option key={beam.physicalMemberId}>{beam.physicalMemberId}</option>)}
+          </select></label>
+          {soffitBeamId && <label>Minimum soffit elevation (mm, model datum) <input type="number" value={soffitElevation} disabled={trialBusy}
+            onChange={event=>{setSoffitElevation(event.target.value);setCandidate(undefined);}}/></label>}
           <label>Compare qualifying candidates by <select value={objective} disabled={trialBusy}
             onChange={event=>{setObjective(event.target.value);setCandidate(undefined);}}>
             <option value="MIN_CONCRETE">Added beam concrete</option><option value="MIN_FRAME_STEEL">Frame cut steel</option></select></label>
-          <button type="button" disabled={trialBusy || Number(depthLimit)<=0} onClick={compareDepths}>Reanalyze frame candidates</button>
+          <button type="button" disabled={trialBusy || (!preserveDimensions && Number(depthLimit)<=0) || Number(linkSpacingIncrement)<1 || Number(linkSpacingIncrement)>100 || Boolean(soffitBeamId && !soffitElevation.trim())} onClick={compareDepths}>Reanalyze frame candidates</button>
           {trialBusy && <button onClick={()=>{trialController.current?.abort();setTrialBusy(false);}}>Cancel trials</button>}
           {trialStatus && <p role="status">{trialStatus}</p>}
+          {soffitIssues.length>0 && <details><summary>Trials below the reviewed soffit limit</summary>
+            <ul>{soffitIssues.map(issue=><li key={issue}>{issue}</li>)}</ul></details>}
           {bearingIssues.length>0 && <details><summary>Trials requiring bearing details</summary>
             <ul>{bearingIssues.map(issue=><li key={issue}>{issue}</li>)}</ul></details>}
           {candidate?.trial && <><ul>{candidate.trial.changes.map(change=><li key={change.physicalMemberId}>

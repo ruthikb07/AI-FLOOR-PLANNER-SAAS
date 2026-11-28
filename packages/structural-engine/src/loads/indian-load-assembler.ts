@@ -99,6 +99,11 @@ export interface ReviewedStructuralInputs {
   readonly engineerApprovalReference?: string | null;
 }
 
+/** Surface pressures in kN/m² for concrete slab self-weight, finish and live load. */
+export function slabGravityPressures(thicknessMm:number,finishKnM2:number,liveKnM2:number) {
+  return {DL:(thicknessMm/1000)*IS875_RCC_UNIT_WEIGHT_KN_M3,SDL:finishKnM2,LL:liveKnM2};
+}
+
 export interface LoadSourceAuditRecord {
   readonly sourceId: string;
   readonly category: 'MEMBER_SELF_WEIGHT' | 'SLAB_PANEL' | 'MASONRY_OR_PARAPET_WALL' | 'STAIRCASE_FLIGHT' | 'WATER_TANK';
@@ -384,13 +389,10 @@ export async function assembleLoadedAnalyticalFrameModel(
     }
 
     const isTopRoof = panel.deckReview ? panel.deckReview.use === 'ROOF' : panel.floorLevel === maxFloorLevel && hasLowerFloor;
-    const intensities = {
-      DL: (panel.thicknessMm / 1000) * IS875_RCC_UNIT_WEIGHT_KN_M3,
-      SDL: inputs.floorFinishKnM2,
-      LL: panel.deckReview?.uniformLiveLoadKnM2 ?? (isTopRoof ? inputs.roofLiveLoadKnM2 : lookupIS875OccupancyLiveLoadKnM2(
+    const intensities = slabGravityPressures(panel.thicknessMm,inputs.floorFinishKnM2,
+      panel.deckReview?.uniformLiveLoadKnM2 ?? (isTopRoof ? inputs.roofLiveLoadKnM2 : lookupIS875OccupancyLiveLoadKnM2(
         panel.roomType, undefined, inputs.occupancyLiveLoadOverridesKnM2,
-      )),
-    };
+      )));
     const physicalSlab = physicalSlabsById.get(panel.id);
     const elevation = physicalSlab?.topElevationMm ?? system.storeys.find(s => s.id === panel.floorId)?.elevationMm;
     const candidates = panel.deckReview ? panel.supportingBeamElementIndices : physicalSlab ? beamIndicesByFloor.get(panel.floorId) ?? [] : panel.supportingBeamElementIndices;
