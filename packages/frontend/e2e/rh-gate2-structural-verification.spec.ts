@@ -7,6 +7,91 @@ const base = process.env.RH_CINEMATIC_URL ?? 'http://127.0.0.1:4177';
 const chrome = process.env.RH_CINEMATIC_CHROME;
 const screenshotsDir = process.env.RH_STRUCTURAL_EVIDENCE_DIR;
 
+for (const scenario of ['sections','longitudinal','links','column','combined'] as const) test(`compares coupled beam and column candidates for ${scenario} and downloads the selected revised frame schedule`,async({page,request})=>{
+  const fixed=scenario!=='sections';
+  test.setTimeout(120_000);
+  const fixtureDir = path.resolve(import.meta.dirname,'../../../docs/structural/6a-evidence');
+  const building = JSON.parse(await readFile(path.join(fixtureDir,'synthetic-two-storey-building.json'),'utf8'));
+  const verification = JSON.parse(await readFile(path.join(fixtureDir,'synthetic-depth-trial.json'),'utf8'));
+  // Seed only the deliberately deficient parent in this run's isolated backend store.
+  const store = process.env.RH_TEST_RUN_PROJECT_STORE;
+  if (!store) throw new Error('An isolated project store is required for the structural browser fixture.');
+  const previousStore = process.env.RH_LOCAL_PROJECTS_DIR;
+  process.env.RH_LOCAL_PROJECTS_DIR=store;
+  let parentId:string;
+  let soffitLimit:{physicalMemberId:string;minimumElevationMm:number} | undefined;
+  try {
+    const {StructuralAnalysisEngine} = await import('../../backend/src/services/structural-analysis-engine.js');
+    const {saveEvaluation} = await import('../../backend/src/services/structural-evaluation-store.js');
+    const benchmark=fixed ? JSON.parse(await readFile(path.join(fixtureDir,`synthetic-coupled-${scenario}.json`),'utf8')) : undefined;
+    const sectionOverrides=fixed ? Object.fromEntries(benchmark.afterChanges.map((member:{physicalMemberId:string;previousWidthMm:number;previousDepthMm:number})=>
+      [member.physicalMemberId,{widthMm:member.previousWidthMm,depthMm:member.previousDepthMm}])) : verification.sectionOverrides;
+    const rebarOverrides=benchmark?.beforeOverrides;
+    const snapshot = await new StructuralAnalysisEngine().analyzeReviewedBuilding(building,verification.inputs,{
+      synthesisOptions:{sectionOverrides,rebarOverrides}});
+    if(!fixed){
+      const id=Object.keys(sectionOverrides)[0]!;
+      const beam=snapshot.system.physicalModel.beams.find(item=>item.physicalMemberId===id)!;
+      soffitLimit={physicalMemberId:id,minimumElevationMm:beam.topElevationMm-350};
+    }
+    parentId = await saveEvaluation({snapshot,inputs:verification.inputs,name:building.name,rebarOverrides,analysisOptions:{sectionOverrides}});
+  } finally {
+    if (previousStore===undefined) delete process.env.RH_LOCAL_PROJECTS_DIR;
+    else process.env.RH_LOCAL_PROJECTS_DIR=previousStore;
+  }
+  const coupled = await request.post(base+'/api/v1/structural/coupled-gravity',{data:{evaluationId:parentId,
+    architectureSha256:verification.inputs.rectangularDeckReviews[0].architectureSha256}});
+  expect(coupled.ok()).toBe(true);
+  const parent = await coupled.json();
+  const saved = await request.post(base+'/api/v1/local-projects',{data:{projectId:building.projectId,name:building.name,building}});
+  expect(saved.ok()).toBe(true);
+  await page.addInitScript(()=>sessionStorage.setItem('rh_welcome_dismissed','true'));
+  await page.goto(base);
+  await page.getByTestId('nav-library').click();
+  await page.getByTestId('open-disk-project-'+building.projectId).first().click();
+  await page.getByTestId('nav-structural_cad').click();
+  await page.getByTestId('struct-tab-analysis').click();
+  await page.getByText('Open a saved coupled evaluation',{exact:true}).click();
+  await page.getByLabel('Evaluation ID / result ID').fill(parentId+'/'+parent.resultId);
+  await page.getByRole('button',{name:'Open coupled evaluation'}).click();
+  if(fixed) await page.getByLabel('Preserve beam and column dimensions').check();
+  else await page.getByLabel('Maximum permitted beam depth').fill('550');
+  if(scenario==='links') await page.getByLabel('Link spacing increment').fill('50');
+  if (soffitLimit) {
+    await page.getByLabel('Maximum permitted beam width').fill('350');
+    await page.getByLabel('Beam with reviewed soffit limit').selectOption(soffitLimit.physicalMemberId);
+    await page.getByLabel('Minimum soffit elevation').fill(String(soffitLimit.minimumElevationMm));
+  }
+  const optimized = page.waitForResponse(response=>response.url().endsWith('/structural/optimize'));
+  await page.getByRole('button',{name:'Reanalyze frame candidates'}).click();
+  const response = await optimized;
+  expect(response.ok()).toBe(true);
+  const result = await response.json();
+  if(fixed) expect(result.receipt.trial).toMatchObject({preserveDimensions:true,linkSpacingIncrementMm:scenario==='links' ? 50 : 25});
+  if(fixed) expect(result.trials[result.receipt.trial.selectedIndex]).toMatchObject({alternative:{longitudinal:'LONGITUDINAL_BARS',links:'TRANSVERSE_LINKS',column:'COLUMN_PERIMETER_CAGE',combined:'COORDINATED_REINFORCEMENT'}[scenario],addedBeamVolumeM3:0,qualified:true});
+  else {
+    await expect(page.getByText('Trials below the reviewed soffit limit')).toBeVisible();
+    expect(result.trials.filter((item:{qualified:boolean})=>item.qualified)).toHaveLength(2);
+  }
+  if(scenario==='links' || scenario==='combined') await expect(page.getByText(/links at \d+ mm/).first()).toBeVisible();
+  await page.getByRole('button',{name:'Select revised gravity evaluation'}).click();
+  await expect(page.getByTestId('coupled-analysis-panel')).toContainText(result.receipt.resultId);
+  const download = page.waitForEvent('download');
+  await page.getByRole('button',{name:'Download preliminary frame BBS'}).click();
+  const csv = await readFile((await (await download).path())!,'utf8');
+  expect(csv).toContain(result.receipt.resultId);
+  if(scenario==='column' || scenario==='combined') expect(csv).toContain('PRELIMINARY_CROSS_TIE_135');
+  if(scenario==='combined'){
+    const nextDownload=page.waitForEvent('download');
+    await page.getByRole('button',{name:'Download longitudinal bar sections (DXF)'}).click();
+    const dxf=await readFile((await (await nextDownload).path())!,'utf8');
+    expect(dxf).toContain(result.receipt.resultId);
+    expect(dxf).toContain('LONGITUDINAL-STEEL');
+    expect(dxf).toContain('CIRCLE');
+  }
+  expect(csv).toContain('TOTAL_RECONCILED');
+});
+
 test('reviews the occupied floor and roof and reopens the coupled 45 kN synthetic gravity result', async ({page,request}) => {
   test.setTimeout(120_000);
   const building = JSON.parse(await readFile(path.resolve(import.meta.dirname,
@@ -46,8 +131,29 @@ test('reviews the occupied floor and roof and reopens the coupled 45 kN syntheti
   await expect(live).toContainText('45.000',{timeout:30000});
   await expect(page.getByText(/Coupled frame check pending/)).toBeVisible();
   await expect(page.getByText(/Coupled foundation check pending/)).toBeVisible();
+  await page.getByText('Nodal displacements and member forces',{exact:true}).click();
+  await page.getByLabel('Force component').selectOption('shearVzKn');
+  await expect(page.getByRole('img',{name:'Local shear Vz (kN)'})).toBeVisible();
+  await expect(page.getByLabel('Displacement node')).toBeVisible();
+  const downloadEvent = page.waitForEvent('download');
+  await page.getByRole('button',{name:'Download this coupled gravity result'}).click();
+  const download = await downloadEvent;
+  const report = JSON.parse(await readFile((await download.path())!,'utf8'));
+  const reference = {evaluationId:report.evaluationId,resultId:report.resultId,architectureSha256:report.architectureSha256};
+  const readback = await request.post(base+'/api/v1/structural/evaluation',{data:reference});
+  expect(readback.ok()).toBe(true);
+  expect(await readback.json()).toEqual(report);
+  await expect(page.getByRole('button',{name:'Preview Drawings'})).toBeDisabled();
+  await expect(page.getByTestId('structural-analysis-panel')).toHaveCount(0);
+  await page.getByRole('button',{name:'Switch to conventional evaluation'}).click();
   await page.getByRole('button',{name:'Reopen saved gravity result'}).click();
   await expect(live).toContainText('45.000');
+  await page.getByTestId('nav-library').click();
+  await page.getByTestId('nav-structural_cad').click();
+  await expect(live).toContainText('45.000');
+  await expect(page.getByTestId('coupled-analysis-panel')).toContainText(report.resultId);
+  await expect(page.getByRole('button',{name:'Preview Drawings'})).toBeDisabled();
+
 });
 
 test.use({

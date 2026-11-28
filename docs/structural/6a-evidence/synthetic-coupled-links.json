@@ -1,0 +1,312 @@
+{
+  "fixture": "Synthetic two-storey gravity frame",
+  "scope": "PRELIMINARY_GRAVITY_FRAME_AND_PADS",
+  "alternative": "TRANSVERSE_LINKS",
+  "beforeOverrides": {
+    "BM_stilt_1": {
+      "barDiaMm": 16,
+      "barCount": 2,
+      "providedLinkSpacingMm": 450
+    },
+    "BM_stilt_4": {
+      "barDiaMm": 16,
+      "barCount": 2,
+      "providedLinkSpacingMm": 450
+    },
+    "BM_upper_1": {
+      "barDiaMm": 16,
+      "barCount": 2,
+      "providedLinkSpacingMm": 450
+    },
+    "BM_upper_4": {
+      "barDiaMm": 16,
+      "barCount": 2,
+      "providedLinkSpacingMm": 450
+    }
+  },
+  "afterChanges": [
+    {
+      "physicalMemberId": "BM_stilt_1",
+      "previousDepthMm": 350,
+      "previousWidthMm": 250,
+      "trialWidthMm": 250,
+      "reinforcement": {
+        "barDiaMm": 16,
+        "barCount": 2,
+        "providedLinkSpacingMm": 231
+      },
+      "failedChecks": [
+        "IS456-BEAM-SHEAR-TORSION"
+      ],
+      "trialDepthMm": 350
+    },
+    {
+      "physicalMemberId": "BM_stilt_4",
+      "previousDepthMm": 350,
+      "previousWidthMm": 250,
+      "trialWidthMm": 250,
+      "reinforcement": {
+        "barDiaMm": 16,
+        "barCount": 2,
+        "providedLinkSpacingMm": 231
+      },
+      "failedChecks": [
+        "IS456-BEAM-SHEAR-TORSION"
+      ],
+      "trialDepthMm": 350
+    },
+    {
+      "physicalMemberId": "BM_upper_1",
+      "previousDepthMm": 350,
+      "previousWidthMm": 250,
+      "trialWidthMm": 250,
+      "reinforcement": {
+        "barDiaMm": 16,
+        "barCount": 2,
+        "providedLinkSpacingMm": 231
+      },
+      "failedChecks": [
+        "IS456-BEAM-SHEAR-TORSION"
+      ],
+      "trialDepthMm": 350
+    },
+    {
+      "physicalMemberId": "BM_upper_4",
+      "previousDepthMm": 350,
+      "previousWidthMm": 250,
+      "trialWidthMm": 250,
+      "reinforcement": {
+        "barDiaMm": 16,
+        "barCount": 2,
+        "providedLinkSpacingMm": 231
+      },
+      "failedChecks": [
+        "IS456-BEAM-SHEAR-TORSION"
+      ],
+      "trialDepthMm": 350
+    }
+  ],
+  "peakFrameUtilization": 0.491,
+  "bearingGeometryReviews": [],
+  "frameSteelKg": 1084,
+  "addedBeamVolumeM3": 0,
+  "padChecksPassed": true,
+  "crossTieMarks": [
+    {
+      "mark": "CX-WIDTH-021",
+      "members": [
+        "COL_C1_L0",
+        "COL_C2_L0",
+        "COL_C3_L0",
+        "COL_C4_L0"
+      ],
+      "countPerMember": 7,
+      "cutLengthMm": 474
+    },
+    {
+      "mark": "CX-DEPTH-022",
+      "members": [
+        "COL_C1_L0",
+        "COL_C2_L0",
+        "COL_C3_L0",
+        "COL_C4_L0"
+      ],
+      "countPerMember": 14,
+      "cutLengthMm": 474
+    },
+    {
+      "mark": "CX-WIDTH-025",
+      "members": [
+        "COL_C1_L1",
+        "COL_C2_L1",
+        "COL_C3_L1",
+        "COL_C4_L1"
+      ],
+      "countPerMember": 13,
+      "cutLengthMm": 474
+    },
+    {
+      "mark": "CX-DEPTH-026",
+      "members": [
+        "COL_C1_L1",
+        "COL_C2_L1",
+        "COL_C3_L1",
+        "COL_C4_L1"
+      ],
+      "countPerMember": 26,
+      "cutLengthMm": 474
+    },
+    {
+      "mark": "CX-WIDTH-029",
+      "members": [
+        "COL_C1_L2",
+        "COL_C2_L2",
+        "COL_C3_L2",
+        "COL_C4_L2"
+      ],
+      "countPerMember": 12,
+      "cutLengthMm": 474
+    },
+    {
+      "mark": "CX-DEPTH-030",
+      "members": [
+        "COL_C1_L2",
+        "COL_C2_L2",
+        "COL_C3_L2",
+        "COL_C4_L2"
+      ],
+      "countPerMember": 24,
+      "cutLengthMm": 474
+    }
+  ],
+  "checkedMembers": [
+    {
+      "id": "BM_stilt_1",
+      "status": "PASSED",
+      "governingComboId": "ULS_15_DL_LL",
+      "links": {
+        "legs": 2,
+        "barDiaMm": 8,
+        "spacingHingeZoneMm": 231,
+        "spacingMidZoneMm": 231,
+        "hingeZoneLengthMm": 618,
+        "label": "2L-T8@231/231 mm"
+      },
+      "barLayout": {
+        "bottom": [
+          {
+            "xMm": 41,
+            "yMm": 41
+          },
+          {
+            "xMm": 209,
+            "yMm": 41
+          }
+        ],
+        "top": [
+          {
+            "xMm": 41,
+            "yMm": 309
+          },
+          {
+            "xMm": 209,
+            "yMm": 309
+          }
+        ],
+        "centroidMm": 41,
+        "effectiveDepthMm": 309
+      }
+    },
+    {
+      "id": "BM_stilt_4",
+      "status": "PASSED",
+      "governingComboId": "ULS_15_DL_LL",
+      "links": {
+        "legs": 2,
+        "barDiaMm": 8,
+        "spacingHingeZoneMm": 231,
+        "spacingMidZoneMm": 231,
+        "hingeZoneLengthMm": 618,
+        "label": "2L-T8@231/231 mm"
+      },
+      "barLayout": {
+        "bottom": [
+          {
+            "xMm": 41,
+            "yMm": 41
+          },
+          {
+            "xMm": 209,
+            "yMm": 41
+          }
+        ],
+        "top": [
+          {
+            "xMm": 41,
+            "yMm": 309
+          },
+          {
+            "xMm": 209,
+            "yMm": 309
+          }
+        ],
+        "centroidMm": 41,
+        "effectiveDepthMm": 309
+      }
+    },
+    {
+      "id": "BM_upper_1",
+      "status": "PASSED",
+      "governingComboId": "ULS_15_DL_LL",
+      "links": {
+        "legs": 2,
+        "barDiaMm": 8,
+        "spacingHingeZoneMm": 231,
+        "spacingMidZoneMm": 231,
+        "hingeZoneLengthMm": 618,
+        "label": "2L-T8@231/231 mm"
+      },
+      "barLayout": {
+        "bottom": [
+          {
+            "xMm": 41,
+            "yMm": 41
+          },
+          {
+            "xMm": 209,
+            "yMm": 41
+          }
+        ],
+        "top": [
+          {
+            "xMm": 41,
+            "yMm": 309
+          },
+          {
+            "xMm": 209,
+            "yMm": 309
+          }
+        ],
+        "centroidMm": 41,
+        "effectiveDepthMm": 309
+      }
+    },
+    {
+      "id": "BM_upper_4",
+      "status": "PASSED",
+      "governingComboId": "ULS_15_DL_LL",
+      "links": {
+        "legs": 2,
+        "barDiaMm": 8,
+        "spacingHingeZoneMm": 231,
+        "spacingMidZoneMm": 231,
+        "hingeZoneLengthMm": 618,
+        "label": "2L-T8@231/231 mm"
+      },
+      "barLayout": {
+        "bottom": [
+          {
+            "xMm": 41,
+            "yMm": 41
+          },
+          {
+            "xMm": 209,
+            "yMm": 41
+          }
+        ],
+        "top": [
+          {
+            "xMm": 41,
+            "yMm": 309
+          },
+          {
+            "xMm": 209,
+            "yMm": 309
+          }
+        ],
+        "centroidMm": 41,
+        "effectiveDepthMm": 309
+      }
+    }
+  ]
+}

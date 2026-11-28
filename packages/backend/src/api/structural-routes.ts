@@ -1,3 +1,4 @@
+import {coupledFrameSectionsDxf} from '../cad/coupled-frame-sections.js';
 /**
  * Backend HTTP Routes for RH Planner's Embedded Awatif v3.4.0 Structural Engineering Engine,
  * RCC/Foundation Design, Protected Localized Global-Reanalysis Optimizer, CAD/BIM Drawings,
@@ -11,9 +12,8 @@ import { AITaskType, canonicalBuildingHash, validateBuildingSchema, type Buildin
 import type { BaseAIProvider } from '@ai-floor-planner/ai-orchestration';
 import {
   getSharedPythonStructuralWorker,
-  assembleLoadedAnalyticalFrameModel,
-  type AnalyticalSolveEnvelope,
   exportStructuralBbsCsv,
+  type generateFrameCandidateSchedule,
   exportStructuralEngineeringDxf,
   exportStructuralEngineeringJsonReport,
   exportStructuralIfc4Step,
@@ -44,8 +44,8 @@ import {
 } from '@ai-floor-planner/structural-engine';
 import { StructuralAnalysisEngine } from '../services/structural-analysis-engine.js';
 import { StructuralDrawingsService } from '../services/structural-drawings-service.js';
-import { checkCoupledGravityFoundations, coupledDesignBlocker } from '../services/coupled-foundation.js';
-import { coupledFrameCandidates, type CoupledFrameRegistry } from '../services/coupled-frame-design.js';
+import { compareCoupledBeamDepths } from '../services/coupled-beam-trials.js';
+import { solveReviewedGravity,CoupledScopeError } from '../services/coupled-gravity.js';
 import { RequestBodyTooLarge, isRecord } from './http-input.js';
 
 const engine = new StructuralAnalysisEngine();
@@ -335,7 +335,7 @@ export async function handleStructuralRoute(
     }
     const format = typeof body.format === 'string' ? body.format.toLowerCase() : 'dxf';
     const query = typeof body.query === 'string' ? body.query.trim() : '';
-    if (action === 'drawings' && !['dxf', 'ifc', 'pdf', 'bbs_csv', 'csv', 'json'].includes(format)) {
+    if (action === 'drawings' && !['dxf', 'ifc', 'pdf', 'bbs_csv', 'csv', 'json', 'frame_bbs_csv','frame_sections_dxf'].includes(format)) {
       sendJson(response, 400, { error: { code: 'UNSUPPORTED_FORMAT', message: "Use 'dxf', 'ifc', 'pdf', 'bbs_csv', or 'json'." } });
       return true;
     }
@@ -344,6 +344,119 @@ export async function handleStructuralRoute(
       return true;
     }
 
+    if (body.selection !== undefined) {
+      const selection = body.selection;
+      if (!isRecord(selection) || !['CONVENTIONAL_FRAME','COUPLED_GRAVITY'].includes(String(selection.analysisMethod)) ||
+          typeof selection.evaluationId !== 'string' || typeof selection.resultId !== 'string' || selection.resultChecksum !== selection.resultId ||
+          ['evaluationId','resultId','architectureSha256'].some(key => body[key] !== undefined && body[key] !== selection[key])) {
+        sendJson(response,409,{error:{code:'INVALID_RESULT_SELECTION',message:'Use the exact selected evaluation reference.'}});
+        return true;
+      }
+      if (selection.analysisMethod === 'CONVENTIONAL_FRAME') {
+        const saved = await readEvaluation(selection.evaluationId,'assistant');
+        if (!saved || selection.resultId !== selection.evaluationId || body.resultId !== undefined ||
+            selection.projectId !== saved.snapshot.system.projectId || selection.structuralRevision !== saved.snapshot.system.structuralRevision ||
+            selection.architectureSha256 !== saved.snapshot.system.sourceArchitecturalSha256 ||
+            (saved.solverBackends !== undefined && selection.solverIdentity !== saved.solverBackends) ||
+            (action === 'optimize' && (!isRecord(body.building) || canonicalBuildingHash(body.building as unknown as Building) !== selection.architectureSha256))) {
+          sendJson(response,409,{error:{code:'INVALID_RESULT_SELECTION',message:'Conventional evaluation reference does not match the saved result.'}});
+          return true;
+        }
+        response.setHeader('X-Structural-Evaluation-Id',selection.evaluationId);
+        Object.assign(body,{evaluationId:selection.evaluationId});
+      } else {
+        Object.assign(body,{evaluationId:selection.evaluationId,resultId:selection.resultId,architectureSha256:selection.architectureSha256});
+      }
+    }
+    if (body.resultId !== undefined) {
+      if (typeof body.resultId !== 'string' || typeof body.evaluationId !== 'string') {
+        sendJson(response,400,{error:{code:'INVALID_COUPLED_REFERENCE',message:'Supply parent and result identifiers.'}});
+        return true;
+      }
+      const parent = await readEvaluation(body.evaluationId,'full');
+      const receipt = await loadCoupledReceipt(body.evaluationId,body.resultId);
+      if (!parent || !isRecord(receipt) || receipt.evaluationId !== body.evaluationId ||
+          receipt.architectureSha256 !== body.architectureSha256 ||
+          receipt.architectureSha256 !== parent.snapshot.system.sourceArchitecturalSha256 ||
+          receipt.structuralRevision !== parent.snapshot.system.structuralRevision ||
+          (isRecord(body.selection) && (body.selection.projectId !== parent.snapshot.system.projectId ||
+            body.selection.structuralRevision !== receipt.structuralRevision || (receipt.solverIdentity !== undefined && body.selection.solverIdentity !== receipt.solverIdentity)))) {
+        sendJson(response,409,{error:{code:'COUPLED_RESULT_MISMATCH',message:'Saved result does not match this evaluation.'}});
+      } else if (action === 'optimize' && body.mode === 'COUPLED_BEAM_DEPTH_TRIAL') {
+        if (validateBuildingSchema(body.building).length || typeof body.maxDepthMm !== 'number' ||
+            !Number.isSafeInteger(body.maxDepthMm) || body.maxDepthMm<=0 ||
+            (body.maxWidthMm!==undefined && (typeof body.maxWidthMm!=='number' || !Number.isSafeInteger(body.maxWidthMm) || body.maxWidthMm<=0)) ||
+            (body.preserveDimensions!==undefined && typeof body.preserveDimensions!=='boolean') ||
+            (body.linkSpacingIncrementMm!==undefined && typeof body.linkSpacingIncrementMm!=='number') ||
+            (body.objective!==undefined && body.objective!=='MIN_CONCRETE' && body.objective!=='MIN_FRAME_STEEL')) {
+          throw new CoupledScopeError('COUPLED_TRIAL_INPUT','Supply the source building and a positive maximum beam depth in millimetres.');
+        }
+        const limit = body.soffitLimit;
+        if (limit !== undefined && (!isRecord(limit) || typeof limit.physicalMemberId !== 'string' || typeof limit.minimumElevationMm !== 'number')) {
+          throw new CoupledScopeError('COUPLED_TRIAL_INPUT','Supply a physical beam and its minimum soffit elevation.');
+        }
+        const soffitLimit = limit && {physicalMemberId:limit.physicalMemberId as string,minimumElevationMm:limit.minimumElevationMm as number};
+        const controller = new AbortController();
+        const cancel = ()=>controller.abort();
+        response.once('close',cancel);
+        try {
+          const result = await compareCoupledBeamDepths(body.building as Building,parent,
+            {...receipt,evaluationId:body.evaluationId} as Awaited<ReturnType<typeof solveReviewedGravity>>,
+            body.resultId,body.maxDepthMm,controller.signal,body.objective,body.maxWidthMm,body.linkSpacingIncrementMm,body.preserveDimensions,soffitLimit);
+          if (!controller.signal.aborted) sendJson(response,200,result);
+        } finally { response.off('close',cancel); }
+      } else if (action === 'case') {
+        const envelope = receipt.envelope;
+        const cases = isRecord(envelope) && (body.kind === 'loadCase' ? envelope.loadCaseResults : envelope.combinationResults);
+        if (!isRecord(cases) || typeof body.caseId !== 'string' || !Object.hasOwn(cases,body.caseId)) {
+          sendJson(response,404,{error:{code:'STRUCTURAL_CASE_NOT_FOUND',message:'Case unavailable in this coupled evaluation.'}});
+        } else sendJson(response,200,{evaluationId:body.evaluationId,resultId:body.resultId,result:cases[body.caseId]});
+      } else if (action === 'design') {
+        const frame = receipt.frameDesign;
+        const foundation = receipt.foundation;
+        const memberId = body.memberId;
+        const groups = [isRecord(frame) && frame.beams,isRecord(frame) && frame.columns,isRecord(foundation) && foundation.footings];
+        const record = groups.filter(Array.isArray).flat().find(item => isRecord(item) &&
+          typeof memberId === 'string' && (item.physicalMemberId === memberId || item.footingId === memberId));
+        if (!record) sendJson(response,404,{error:{code:'STRUCTURAL_MEMBER_NOT_FOUND',message:'Member design unavailable in this coupled evaluation.'}});
+        else sendJson(response,200,{evaluationId:body.evaluationId,resultId:body.resultId,record});
+      } else if (action === 'drawings' && (format === 'frame_bbs_csv' || format==='frame_sections_dxf')) {
+        const schedule = isRecord(receipt.frameDesign) && receipt.frameDesign.schedule;
+        if (!isRecord(schedule) || schedule.scope !== 'PRELIMINARY_GRAVITY_FRAME_ONLY' ||
+            !Array.isArray(schedule.bbsEntries) || !isRecord(schedule.quantities) ||
+            !isRecord(schedule.quantities.massReconciliationAudit) || schedule.quantities.massReconciliationAudit.isReconciled !== true) {
+          sendJson(response,422,{error:{code:'COUPLED_FRAME_SCHEDULE_UNAVAILABLE',message:'Reconciled coupled frame reinforcement records are required.'}});
+          return true;
+        }
+        if(format==='frame_sections_dxf'){
+          const frame=receipt.frameDesign;
+          if(!isRecord(frame) || !Array.isArray(frame.beams) || !isRecord(schedule.reinforcement) || !Array.isArray(schedule.reinforcement.columns)){
+            sendJson(response,422,{error:{code:'COUPLED_SECTION_GEOMETRY_REQUIRED',message:'Saved frame section coordinates required.'}});
+            return true;
+          }
+          const drawing=coupledFrameSectionsDxf(schedule as ReturnType<typeof generateFrameCandidateSchedule>,frame.beams,body.resultId,parent.snapshot.system.structuralRevision);
+          response.writeHead(200,{'Content-Type':'application/dxf','Content-Disposition':`attachment; filename="preliminary-sections-${body.resultId}.dxf"`});
+          response.end(drawing);
+          return true;
+        }
+        const csv = exportStructuralBbsCsv(schedule as ReturnType<typeof generateFrameCandidateSchedule>,{
+          projectName:parent.name,sourceArchitecturalSha256:parent.snapshot.system.sourceArchitecturalSha256,
+          structuralRevision:parent.snapshot.system.structuralRevision,lifecycleStatus:'PRELIMINARY_GRAVITY_FRAME_ONLY'});
+        response.writeHead(200,{'Content-Type':'text/csv; charset=utf-8',
+          'Content-Disposition':`attachment; filename="preliminary-frame-${body.resultId}.csv"`});
+        response.end(`# EvaluationId=${body.evaluationId},ResultId=${body.resultId}\r\n` + csv);
+      } else if (action === 'coupled-gravity' || action === 'evaluation' || (action === 'drawings' && format === 'json')) {
+        if (action === 'drawings') response.setHeader('Content-Disposition',`attachment; filename="coupled-gravity-${body.resultId}.json"`);
+        sendJson(response,200,{...receipt,resultId:body.resultId});
+      } else {
+        sendJson(response,422,{error:{code:'COUPLED_OPERATION_UNSUPPORTED',message:'This operation requires a method validated for the selected coupled gravity result.'}});
+      }
+      return true;
+    }
+    if ((format === 'frame_bbs_csv' || format==='frame_sections_dxf') && action === 'drawings') {
+      sendJson(response,422,{error:{code:'COUPLED_REFERENCE_REQUIRED',message:'Select a saved coupled gravity result for the frame-only schedule.'}});
+      return true;
+    }
     if (['case', 'design', 'evaluation', 'deck-topology', 'alignment-preview', 'coupled-gravity'].includes(action) && typeof body.evaluationId !== 'string') {
       sendJson(response, 400, { error: { code: 'INVALID_STRUCTURAL_EVALUATION', message: 'An evaluation identifier is required.' } });
       return true;
@@ -358,74 +471,15 @@ export async function handleStructuralRoute(
         return true;
       }
       if (action === 'coupled-gravity') {
-        const system = saved.snapshot.system;
-        if (typeof body.resultId === 'string') {
-          const cached = await loadCoupledReceipt(String(body.evaluationId),body.resultId);
-          if (!isRecord(cached) || cached.architectureSha256!==body.architectureSha256 ||
-              cached.structuralRevision!==system.structuralRevision || cached.evaluationId!==body.evaluationId) {
-            sendJson(response,409,{error:{code:'COUPLED_RESULT_MISMATCH',message:'Saved result does not match this evaluation.'}});
-          } else sendJson(response,200,{...cached,resultId:body.resultId});
-          return true;
+        if (body.architectureSha256 !== saved.snapshot.system.sourceArchitecturalSha256) {
+          throw new CoupledScopeError('COUPLED_DECK_SCOPE','The selected architecture has changed.');
         }
-        const panels = system.slabPanels;
-        const reviews = panels.map(panel => panel.deckReview);
-        const stairConflict = system.stairWaists.some(stair=>{
-          const box=stair.boundsMm;
-          if (!box || !stair.bearingReview || !stair.hasExplicitStraightFlightGeometry) return true;
-          return panels.some(panel=>{
-            const slab=panel.boundsMm, top=panel.deckReview?.structuralTopMm;
-            return slab && (top===stair.baseElevationMm || top===stair.topElevationMm) &&
-              Math.min(slab.maxX,box.maxX)>Math.max(slab.minX,box.minX) &&
-              Math.min(slab.maxY,box.maxY)>Math.max(slab.minY,box.minY);
-          });
-        });
-        if (body.architectureSha256 !== system.sourceArchitecturalSha256 || !panels.length ||
-            reviews.some(review => !review) || stairConflict ||
-            !system.storeys.every(floor => panels.some(p=>p.floorId===floor.id))) {
-          sendJson(response,422,{error:{code:'COUPLED_DECK_SCOPE',message:'A matching revision and reviewed rectangular decks or independent grid bays at every frame level, including the roof, are required. Stair systems require regional analysis.'}});
-          return true;
-        }
-        const gravityInputs = {...saved.inputs, seismic:undefined, wind:undefined};
-        const {analyticalModel,loadTakeoff} = await assembleLoadedAnalyticalFrameModel(system,gravityInputs,undefined,
-          {meshedSlabPanelIds:new Set(panels.map(p=>p.id))});
-        if (Object.values(loadTakeoff.unassignedGravityKnByCase ?? {}).some(n=>n!==0)) {
-          sendJson(response,422,{error:{code:'UNASSIGNED_GRAVITY',message:'The saved frame has an unresolved gravity source.'}});
-          return true;
-        }
-        const decks = panels.map(panel => {
-          const review = panel.deckReview!;
-          const source = saved.snapshot.loadTakeoff.loadSourceAudit?.find(item=>item.sourceId===panel.id && item.category==='SLAB_PANEL');
-          const forces = source?.gravityTransfer?.forceByCaseKn;
-          if (!forces || !panel.boundsMm || !panel.supportingBeamElementIndices.length || !panel.areaM2 ||
-              !['DL','SDL','LL'].every(id=>Number.isFinite(forces[id]) && forces[id]! >= 0)) throw new Error('Missing reviewed deck pressure ledger.');
-          return {id:panel.id,boundsMm:panel.boundsMm,topMm:review.structuralTopMm,thicknessMm:review.thicknessMm,
-            reference:review.reference,elasticityKPa:system.elements[panel.supportingBeamElementIndices[0]!]!.section.elasticityKPa,
-            supportingBeamElementIndices:panel.supportingBeamElementIndices,
-            pressures:Object.fromEntries(['DL','SDL','LL'].map(id=>[id,forces[id]!/panel.areaM2]))};
-        });
         const controller = new AbortController();
         const cancel = () => controller.abort();
         response.once('close',cancel);
-        const solved = await getSharedPythonStructuralWorker().request<PythonWorkerResponseBase & {
-          envelope?:AnalyticalSolveEnvelope; slabLoadLedger?:unknown; frameRegistry?:CoupledFrameRegistry;
-        }>({action:'reviewed_rectangular_gravity', model:analyticalModel,decks},undefined,controller.signal)
+        const receipt = await solveReviewedGravity(saved,String(body.evaluationId),controller.signal)
           .finally(()=>response.off('close',cancel));
-        if (!solved.ok || !solved.envelope || !solved.frameRegistry) {
-          sendJson(response,422,{error:{code:'COUPLED_SOLVE_FAILED',message:solved.message}});
-          return true;
-        }
-        const results = [...Object.values(solved.envelope.loadCaseResults), ...Object.values(solved.envelope.combinationResults)];
-        if (!results.length || results.some(r=>!r.equilibrium.isEquilibrated)) {
-          sendJson(response,422,{error:{code:'COUPLED_EQUILIBRIUM_FAILED',message:'Coupled gravity forces or moments failed equilibrium.'}});
-          return true;
-        }
-        const blocker=coupledDesignBlocker(saved,solved.envelope);
-        const receipt = {evaluationId:body.evaluationId,architectureSha256:system.sourceArchitecturalSha256,
-          structuralRevision:system.structuralRevision,scope:'ELASTIC_GRAVITY_COMPRESSION_ONLY_BEARINGS',
-          slabLoadLedger:solved.slabLoadLedger,envelope:solved.envelope,
-          stairLoadTransfers:loadTakeoff.loadSourceAudit?.filter(source=>source.category==='STAIRCASE_FLIGHT'),
-          frameDesign:coupledFrameCandidates(saved,solved.envelope,solved.frameRegistry,blocker),
-          foundation:checkCoupledGravityFoundations(saved,solved.envelope,blocker)};
+        controller.signal.throwIfAborted();
         const resultId = await saveCoupledReceipt(String(body.evaluationId),receipt);
         sendJson(response,200,{...receipt,resultId});
         return true;
@@ -795,7 +849,7 @@ export async function handleStructuralRoute(
 
       if (format === 'json') {
         const jsonReport = exportStructuralEngineeringJsonReport(snapshot, name, inputs, evaluation.regeneration);
-        const buf = Buffer.from(jsonReport, 'utf-8');
+        const buf = Buffer.from(body.selection ? JSON.stringify({...JSON.parse(jsonReport),selection:body.selection}) : jsonReport, 'utf-8');
         response.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': String(buf.length),
@@ -863,6 +917,10 @@ export async function handleStructuralRoute(
   } catch (err) {
     if (response.destroyed) return true;
     if (err instanceof RequestBodyTooLarge) throw err;
+    if (err instanceof CoupledScopeError) {
+      sendJson(response,422,{error:{code:err.code,message:err.message}});
+      return true;
+    }
     if (err instanceof DeckReviewError) {
       sendJson(response, 422, { error: { code: 'UNSUPPORTED_DECK_REVIEW', message: err.message } });
       return true;

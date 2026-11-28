@@ -1,3 +1,4 @@
+import {readEvaluation,saveEvaluation} from '../services/structural-evaluation-store.js';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -179,12 +180,45 @@ it('checks a shared plate edge against the saved frame and rejects a coincident 
     const reviewed = await post('analyze',{building,reviewedInputs:fixtureInputs});
     const qualified = await reviewed.json() as { evaluationId:string; error?:unknown; snapshot:StructuralEvaluationSummary };
     expect(reviewed.status,JSON.stringify(qualified.error)).toBe(200);
+    // A backend-only request has no renderer, scene, floor group or camera.
+    const system=qualified.snapshot.system;
+    expect(system.storeys.map(storey=>[storey.id,storey.elevationMm])).toEqual([['stilt',0],['upper',3100]]);
+    expect([...new Set(system.physicalModel.beams.filter(beam=>beam.floorId==='upper').map(beam=>beam.topElevationMm))]).toEqual([5900]);
+    const lowerColumns=system.physicalModel.columns.filter(column=>column.topElevationMm===3100);
+    const upperColumns=system.physicalModel.columns.filter(column=>column.baseElevationMm===3100);
+    expect(lowerColumns).toHaveLength(4);
+    expect(upperColumns).toHaveLength(4);
+    const sharedNodes=lowerColumns.map(column=>column.endAnalyticalNodeIndex).sort((a,b)=>a-b);
+    expect(upperColumns.map(column=>column.startAnalyticalNodeIndex).sort((a,b)=>a-b)).toEqual(sharedNodes);
+    for(const nodeIndex of sharedNodes) expect(system.nodes[nodeIndex]!.positionM[2]).toBeCloseTo(3.1,12);
+    const deckBeams=system.physicalModel.beams.filter(beam=>beam.floorId==='stilt');
+    expect(deckBeams.length).toBeGreaterThan(0);
+    for(const beam of deckBeams){
+      expect(beam.topElevationMm).toBe(3100);
+      expect(sharedNodes).toContain(beam.startAnalyticalNodeIndex);
+      expect(sharedNodes).toContain(beam.endAnalyticalNodeIndex);
+    }
+    const changedBuilding={...building,floors:building.floors.map(floor=>floor.id==='upper' ? {...floor,elevationMm:3200} : floor)};
+    const changedHash=canonicalBuildingHash(changedBuilding as unknown as import('@ai-floor-planner/core').Building);
+    const shiftedReview=await post('analyze',{building:changedBuilding,reviewedInputs:{...fixtureInputs,
+      rectangularDeckReviews:rectangularDeckReviews.map(review=>({...review,architectureSha256:changedHash})),
+    }});
+    expect(shiftedReview.status).toBe(422);
     const coupled = await post('coupled-gravity',{evaluationId:qualified.evaluationId,architectureSha256:digest});
     const assessed = await coupled.json() as {error?:unknown;resultId:string;envelope:AnalyticalSolveEnvelope;
       foundation:{status:string;reason?:string;footings:{serviceLoadPKn:number;factoredLoadPuKn:number}[]};
       frameDesign:{status:string;reason?:string;beams:StructuralEvaluationSummary['rccDesign']['beams'];columns:StructuralEvaluationSummary['rccDesign']['columns']};
       slabLoadLedger:{forceKn:Record<string,number>;bearingTransfer:Record<string,{verticalResidualKn:number;momentResidualKnM:number[];minimumBearingReactionKn:number;requiresHoldDown:boolean}>}[]};
     expect(coupled.status,JSON.stringify(assessed.error)).toBe(200);
+    const reviewedEvaluation=await readEvaluation(qualified.evaluationId);
+    expect(reviewedEvaluation).toBeDefined();
+    const reviewedSnapshot=reviewedEvaluation!.snapshot;
+    const legacyId=await saveEvaluation({...reviewedEvaluation!,snapshot:{...reviewedSnapshot,loadTakeoff:{
+      ...reviewedSnapshot.loadTakeoff,loadSourceAudit:reviewedSnapshot.loadTakeoff.loadSourceAudit?.filter(source=>source.category!=='SLAB_PANEL'),
+    }}});
+    const legacyResponse=await post('coupled-gravity',{evaluationId:legacyId,architectureSha256:digest});
+    expect(legacyResponse.status).toBe(200);
+    expect((await legacyResponse.json() as typeof assessed).slabLoadLedger).toEqual(assessed.slabLoadLedger);
     expect(assessed.slabLoadLedger.map((item:{forceKn:unknown})=>item.forceKn)).toEqual([
       {DL:40,SDL:10,LL:30},{DL:40,SDL:10,LL:15}]);
     for (const slab of assessed.slabLoadLedger) {
@@ -232,6 +266,48 @@ it('checks a shared plate edge against the saved frame and rejects a coincident 
         expect(Math.abs(actualM / expectedM - 1)).toBeLessThan(1e-5);
         shorteningChecks.push({ columnId: column.id, actualM, expectedM });
       }
+    }
+    const selected = {evaluationId:qualified.evaluationId,architectureSha256:digest,resultId:assessed.resultId};
+    for (const action of ['evaluation','drawings']) {
+      const selectedResponse = await post(action,{...selected,format:'json'});
+      expect(selectedResponse.status).toBe(200);
+      expect(await selectedResponse.json()).toEqual(assessed);
+    }
+    const selection = {...selected,projectId:qualified.snapshot.system.projectId,structuralRevision:qualified.snapshot.system.structuralRevision,
+      analysisMethod:'COUPLED_GRAVITY',solverIdentity:live.diagnostics.executionBackend,resultChecksum:selected.resultId};
+    expect(await (await post('evaluation',{selection})).json()).toEqual(assessed);
+    for (const mismatch of [{projectId:'other'},{resultChecksum:'bad'},{structuralRevision:-1},{resultId:undefined}]) {
+      expect((await post('evaluation',{evaluationId:selected.evaluationId,selection:{...selection,...mismatch}})).status).toBe(409);
+    }
+    const conventionalCases = qualified.snapshot.solveEnvelope;
+    const conventional = {...selection,analysisMethod:'CONVENTIONAL_FRAME',resultId:selected.evaluationId,resultChecksum:selected.evaluationId,
+      solverIdentity:[...new Set([...Object.values(conventionalCases.loadCaseResults),...Object.values(conventionalCases.combinationResults)]
+        .map(result=>result.diagnostics.executionBackend))].sort().join(', ')};
+    expect((await post('evaluation',{selection:conventional})).status).toBe(200);
+    expect((await post('evaluation',{selection:{...conventional,resultId:selected.resultId,resultChecksum:selected.resultId}})).status).toBe(409);
+    const frameCsv = await post('drawings',{selection,format:'frame_bbs_csv'});
+    expect(frameCsv.status).toBe(200);
+    const scheduleText = await frameCsv.text();
+    expect(scheduleText).toContain(selected.resultId);
+    expect(scheduleText).toContain('PRELIMINARY_GRAVITY_FRAME_ONLY');
+    expect(scheduleText).toContain('TOTAL_RECONCILED');
+    expect(scheduleText).not.toMatch(/,(?:SLAB|FOOTING|STAIR),/);
+    const frameSchedule = (assessed.frameDesign as typeof assessed.frameDesign & {
+      schedule:ReturnType<typeof import('@ai-floor-planner/structural-engine').generateFrameCandidateSchedule>
+    }).schedule;
+    const barMass = frameSchedule.bbsEntries.reduce((sum,row)=>sum +
+      row.totalBars * row.cuttingLengthMm / 1000 * Math.PI * (row.barDiaMm/2000)**2 * 7850,0);
+    expect(frameSchedule.quantities.massReconciliationAudit.totalCutSteelMassKg).toBeCloseTo(barMass,2);
+    expect(new Set(frameSchedule.bbsEntries.flatMap(row=>row.physicalMemberIds))).toEqual(new Set(
+      [...assessed.frameDesign.beams,...assessed.frameDesign.columns].map(member=>member.physicalMemberId)));
+    const column = assessed.frameDesign.columns[0]!;
+    expect(await (await post('design',{...selected,memberId:column.physicalMemberId})).json()).toEqual({
+      evaluationId:selected.evaluationId,resultId:selected.resultId,record:column});
+    expect((await post('design',{...selected,memberId:'absent'})).status).toBe(404);
+    expect(await (await post('case',{...selected,kind:'loadCase',caseId:'LL'})).json()).toEqual({
+      evaluationId:selected.evaluationId,resultId:selected.resultId,result:live});
+    for (const action of ['optimize','drawings']) {
+      expect((await post(action,{...selected,format:'dxf'})).status).toBe(422);
     }
     const reopen = await post('coupled-gravity',{evaluationId:qualified.evaluationId,architectureSha256:digest,resultId:assessed.resultId});
     expect(await reopen.json()).toEqual(assessed);

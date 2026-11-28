@@ -38,8 +38,10 @@ def test_cached_rectangle_reproduces_every_signed_upstream_moment(axial_kn, tmp_
     monkeypatch.setenv('RH_SECTION_CACHE_DIR', str(tmp_path))
     _biaxial_contour(key, axial_kn, 20)
     _biaxial_contour.cache_clear()
-    _, _, xs, ys = _biaxial_contour(key, axial_kn, 20)
+    ux, uy, xs, ys = _biaxial_contour(key, axial_kn, 20)
     section, _ = _build_section(*key)
+    assert ux == abs(float(section.ultimate_bending_capacity(theta=0.0, n=axial_kn*1000).m_x))/1e6
+    assert uy == abs(float(section.ultimate_bending_capacity(theta=math.pi/2, n=axial_kn*1000).m_y))/1e6
     reference = section.biaxial_bending_diagram(n=axial_kn*1000, n_points=20, progress_bar=False)
     rx, ry = reference.get_results_lists()
     for got, expected in zip(xs+ys, rx+ry, strict=True):
