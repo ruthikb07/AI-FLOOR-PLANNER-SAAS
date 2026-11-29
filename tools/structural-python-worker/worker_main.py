@@ -37,6 +37,7 @@ import sys
 import time
 import traceback
 from bisect import bisect_left
+from collections import OrderedDict
 from decimal import Decimal
 from functools import cached_property, lru_cache
 from typing import Any
@@ -63,6 +64,7 @@ from concreteproperties import (
     SteelProfile,
     add_bar,
 )
+from concreteproperties.results import UltimateBendingResults
 
 SCHEMA_VERSION = "CARBON4_PY_STRUCTURAL_V1"
 PYNITE_COMMIT_SHA = "fdf3e12b102716b7009e64335be6916377d70f31"
@@ -1355,6 +1357,34 @@ def _ray_capacity_from_biaxial_polygon(
     return mx_cap, my_cap, dem_mag / best_dist
 
 
+class _MemoizedConcreteSection(ConcreteSection):
+    @cached_property
+    def _equilibrium_actions(self) -> OrderedDict[tuple[str, float], tuple[float, float, float, float, float, float]]:
+        return OrderedDict()
+
+    def ultimate_normal_force_convergence(self, d_n: float, n: float, ultimate_results: UltimateBendingResults) -> float:
+        # Brent may revisit the exact same angle and neutral-axis depth for a
+        # different axial demand. The upstream section actions depend on the
+        # section, angle and depth. The residual still uses the current demand.
+        key = (float(ultimate_results.theta).hex(), d_n)
+        cache = self._equilibrium_actions
+        actions = cache.get(key)
+        if actions is None:
+            residual = super().ultimate_normal_force_convergence(d_n, n, ultimate_results)
+            if len(cache) == 512:
+                cache.popitem(last=False)
+            cache[key] = (ultimate_results.d_n, ultimate_results.k_u, ultimate_results.n,
+                          ultimate_results.m_x, ultimate_results.m_y, ultimate_results.m_xy)
+            return residual
+
+        cache.move_to_end(key)
+        (ultimate_results.d_n, k_u, ultimate_results.n,
+         ultimate_results.m_x, ultimate_results.m_y, ultimate_results.m_xy) = actions
+        if self.reinf_geometries_lumped or self.strand_geometries:
+            ultimate_results.k_u = k_u
+        return n - ultimate_results.n
+
+
 @lru_cache(maxsize=32)
 def _build_section(fck, fy, dimensions, polygon, bars):
     # This worker has one fixed steel model, concrete stress block and upstream
@@ -1383,7 +1413,7 @@ def _build_section(fck, fy, dimensions, polygon, bars):
         placed_bars.append((x, y, radius))
         geom = add_bar(geometry=geom, area=area, material=steel, x=x, y=y, n=16)
 
-    return ConcreteSection(geom), fs_0002
+    return _MemoizedConcreteSection(geom), fs_0002
 
 
 @lru_cache(maxsize=128)

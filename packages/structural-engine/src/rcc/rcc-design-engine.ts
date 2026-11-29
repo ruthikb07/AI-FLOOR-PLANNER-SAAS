@@ -1137,16 +1137,19 @@ function designSinglePhysicalBeam(
   const svStrength = vusN > 1 ? (asvMm2 * 0.87 * linkFy * dEff) / vusN : 300;
   const svMidRaw = Math.min(0.75 * dEff, 300, svMinShear, svStrength);
   const spacingMidMm = providedSpacing ?? (rebarOverride?.stirrupSpacingMm
-    ? Math.max(65, Math.min(svMidRaw, rebarOverride.stirrupSpacingMm))
-    : Math.max(75, Math.floor(svMidRaw / 10) * 10));
+    ? Math.max(1, Math.min(svMidRaw, rebarOverride.stirrupSpacingMm))
+    : Math.max(1, Math.floor(svMidRaw / 10) * 10));
 
   const minMainDia = Math.min(topBars.barDiaMm, bottomBars.barDiaMm);
   const spacingHingeMm = providedSpacing ?? (ductileIS13920
-    ? Math.max(65, Math.min(spacingMidMm, Math.floor(Math.min(dEff / 4, 8 * minMainDia, 100) / 5) * 5))
+    ? Math.max(1, Math.min(spacingMidMm, Math.floor(Math.min(dEff / 4, 8 * minMainDia, 100) / 5) * 5))
     : spacingMidMm);
 
   const uniformLimit=Math.min(svMidRaw,ductileIS13920 ? Math.min(dEff/4,8*minMainDia,100) : Infinity);
-  const linksFit = spacingMidMm > stBarDia && spacingHingeMm > stBarDia &&
+  // A construction grid can reduce a pitch, but must never force it above
+  // the verified section limit. Concrete must fit between consecutive links.
+  const minimumAlongBeamMm = stBarDia + (maxAggregateSizeMm ?? 20) + 5;
+  const linksFit = spacingMidMm >= minimumAlongBeamMm && spacingHingeMm >= minimumAlongBeamMm &&
     spacingMidMm <= svMidRaw && spacingHingeMm <= uniformLimit;
   const vCapProvidedN = tauC * meta.widthMm * dEff + (asvMm2 * 0.87 * linkFy * dEff) / spacingHingeMm;
   const utilShear = Math.max(tauV / tauCMax, (veKn * 1000) / Math.max(1, vCapProvidedN),

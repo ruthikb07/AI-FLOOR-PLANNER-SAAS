@@ -130,8 +130,14 @@ it('designs independently from signed stations on the actual analytical children
     const shallowResult = runFrameRccDesign({...system, elements: shallow.elements,
       memberMetadata: [{...meta, depthMm: shallowDepthMm}]}, inputs, shallowResponse).beams[0]!;
     expect(shallowResult.nominalShearStressMPa).toBeLessThan(shallowResult.maxShearLimitTauCMaxMPa);
-    expect(shallowResult.stirrups.spacingMidZoneMm).toBeGreaterThan(shallowResult.maxUniformLinkSpacingMm!);
-    expect(shallowResult.ruleChecks.find(rule => rule.ruleId === 'IS456-BEAM-SHEAR-TORSION')?.status).toBe('FAILED');
+    expect(shallowResult.stirrups.spacingMidZoneMm).toBe(60);
+    expect(shallowResult.stirrups.spacingMidZoneMm).toBeLessThanOrEqual(shallowResult.maxUniformLinkSpacingMm!);
+    expect(shallowResult.ruleChecks.find(rule => rule.ruleId === 'IS456-BEAM-SHEAR-TORSION')?.status).toBe('PASSED');
+    const overPitch = runFrameRccDesign({...system, elements: shallow.elements,
+      memberMetadata: [{...meta, depthMm: shallowDepthMm}]}, inputs, shallowResponse,
+      {'A-C': {providedLinkSpacingMm: 75}}).beams[0]!;
+    expect(overPitch.stirrups.spacingMidZoneMm).toBeGreaterThan(overPitch.maxUniformLinkSpacingMm!);
+    expect(overPitch.ruleChecks.find(rule => rule.ruleId === 'IS456-BEAM-SHEAR-TORSION')?.status).toBe('FAILED');
   } finally {
     solver.dispose();
   }

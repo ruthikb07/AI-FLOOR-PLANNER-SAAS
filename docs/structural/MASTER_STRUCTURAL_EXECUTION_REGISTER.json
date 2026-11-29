@@ -40,6 +40,8 @@
     "engineeringScope": "Actual full-length independent top and bottom rows and per-direction capacity, reviewed aggregate-based fit when provided, discrete ordinary vertical link sizing, candidate-specific symmetric column cage distributions, and geometrical ordinary column pitch/restraint. Straight support embedment and the selected beam face versus selected column longitudinal paths can be screened with revision-matched reviews.",
     "architectureScope": "Reviewed horizontal beam envelopes are screened against registered canonical spaces, apertures, shafts, stairs and service reservations in the implemented geometry scope. Candidate selection retains reviewed manual soffit limits. Column projection, usable-area optimization and unsupported architectural envelopes remain open.",
     "deliveryScope": "Selected coupled DXF carries project, evaluation, architecture revision and result identifiers, physical section coordinates, preliminary longitudinal spans, lifts and scheduled link bands. Bar bends, splices, full 3D cages, joint details, coupled IFC and coupled PDF remain open.",
+    "fullRegressionFollowup": "Hosted 5500dc2 passed declaration build, independent IFC readback and the 288-case planning benchmark. Its main job failed two acceptance assertions from an artificial 65 mm minimum hinge pitch, a 600-second multi-solver test, and an evicted browser response body. The pitch clamp was removed and full-fit limits retained. Original engineering assertions and the 60 mm and impossible aggregate-spacing negative cases passed. Chromium readback now reopens the exact evaluation identifier returned by the browser.",
+    "performanceFollowup": "The 5500dc2 Windows empty and first partially populated cache runs both hit the unchanged 600-second timeout. A later accumulated-cache retry completed in 217.75 seconds end to end. Bounded exact fiber action reuse matched 20- and 36-point upstream contours bit for bit in four focused tests and reduced CPU time by 12.5 percent on its sample. An empty-cache run with exact reuse and the prior pitch defaults still timed out. The 300-second gate applies to fresh caches and remains open.",
     "unsupported": "Mixed diameters within a beam face, independently curtailed support bars, approved hook or lap geometry, full joint congestion or joint shear and ductile confinement, wider coupled slab and lateral methods, real-project connection and soils evidence, and professional structural approval."
   },
   "selectedCoupledResultCheckpoint": {
@@ -310,7 +312,7 @@
       "severity": "release gate",
       "component": "Windows G+5 performance",
       "baselineObservation": "Original deadline: 600 seconds.\n\nIsolated instrumented completion: 596.805 seconds.\n\nConcurrent run: timed out.\n\nFiber-section computation dominates the measured worker workload.",
-      "currentStatus": "VERIFIED_FOR_SYNTHETIC_G5_WINDOWS_FIXTURE",
+      "currentStatus": "OPEN_AFTER_REINFORCEMENT_CONTINUATION",
       "reproductionSteps": "Run the G+5 export test in carbon4-deliverables-and-ifc.test.ts against the locked structural worker, with separate empty cache and artifact directories for cold repeats and the same cache for the warm run.",
       "expectedBehavior": "Cold end-to-end wall clock below 300 seconds for this fixture.",
       "confirmedRootCause": null,
