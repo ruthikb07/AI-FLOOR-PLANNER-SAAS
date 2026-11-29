@@ -302,6 +302,15 @@ describe('Milestone 5.1 Gates 11 & 12 — 12-Project Engineering Acceptance Matr
       status: 'CHECKS_PASSED_WITHIN_SCOPE', initialFindings: 0, remainingFindings: 0, revisionsAnalyzed: 1, blockers: [],
     });
     expect(snapshotDrawingApprovalStatus(passing.snapshot)).toBe('PRELIMINARY_FOR_ENGINEER_REVIEW');
+    const shallowPlinthBeams = passing.snapshot.rccDesign.beams.filter(
+      beam => beam.category === 'PLINTH_BEAM' && beam.depthMm === 300,
+    );
+    expect(shallowPlinthBeams).toHaveLength(6);
+    for (const beam of shallowPlinthBeams) {
+      expect(beam.status).toBe('PASSED');
+      expect(beam.stirrups.spacingHingeZoneMm).toBe(60);
+      expect(beam.stirrups.spacingHingeZoneMm).toBeLessThanOrEqual(beam.effectiveDepthMm / 4);
+    }
 
     const missingSoil = await regenerateStructuralDesign({
       building: bungalow,
@@ -311,6 +320,26 @@ describe('Milestone 5.1 Gates 11 & 12 — 12-Project Engineering Acceptance Matr
       status: 'INPUT_REVIEW_REQUIRED', revisionsAnalyzed: 1, blockers: [expect.stringContaining('reviewed site report')],
     });
   }, 20_000);
+
+  it('fails shallow plinth links when reviewed aggregate clearance exceeds the hinge pitch limit', async () => {
+    const maximumAggregateSizeMm = 50;
+    const snapshot = await evaluateFullBuildingStructuralSystem({
+      building: bungalow,
+      inputs: { ...REVIEWED_INPUTS_FEASIBLE, maximumAggregateSizeMm },
+    });
+    expect(snapshot.designLifecycleStatus).toBe('DESIGN_FAILED');
+    const failedBeams = snapshot.rccDesign.beams.filter(beam => beam.status === 'FAILED');
+    expect(failedBeams).toHaveLength(6);
+    expect(snapshot.rccDesign.failedMemberCount).toBe(failedBeams.length);
+    for (const beam of failedBeams) {
+      expect(beam).toMatchObject({ category: 'PLINTH_BEAM', depthMm: 300 });
+      const minimumPitchMm = beam.stirrups.barDiaMm + maximumAggregateSizeMm + 5;
+      expect(minimumPitchMm).toBeGreaterThan(beam.effectiveDepthMm / 4);
+      expect(beam.ruleChecks.filter(rule => rule.status === 'FAILED').map(rule => rule.ruleId)).toEqual([
+        'IS456-BEAM-SHEAR-TORSION',
+      ]);
+    }
+  });
 
   it('honors cancellation before starting any regeneration candidate', async () => {
     const reason = new Error('The architectural revision changed.');

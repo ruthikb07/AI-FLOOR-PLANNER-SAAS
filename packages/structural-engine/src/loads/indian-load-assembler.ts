@@ -77,6 +77,8 @@ export interface SeismicReviewedInputs {
 }
 
 export interface ReviewedStructuralInputs {
+  /** Reviewed nominal maximum aggregate size used for reinforcement fit (mm). */
+  readonly maximumAggregateSizeMm?:number;
   readonly stairBearingReviews?: readonly StairBearingReview[];
   readonly rectangularDeckReviews?: readonly import('../assembly/reviewed-decks.js').RectangularDeckReview[];
   readonly concreteGrade: ConcreteGrade;

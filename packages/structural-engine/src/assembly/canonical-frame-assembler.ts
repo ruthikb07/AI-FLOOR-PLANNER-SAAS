@@ -197,11 +197,16 @@ export interface SynthesizedStructuralSystem {
 }
 
 export interface RebarOverrideSpec {
+  readonly columnIntermediateBarsPerDepthFace?:number;
+  readonly beamTopBars?: {readonly barDiaMm:number;readonly barCount:number};
+  readonly beamBottomBars?: {readonly barDiaMm:number;readonly barCount:number};
   readonly barDiaMm?: number;
   readonly barCount?: number;
   readonly stirrupSpacingMm?: number;
   /** Actual uniform vertical link spacing for a provided-cage check (mm). */
   readonly providedLinkSpacingMm?:number;
+  /** Diameter of the explicit uniform vertical link cage (mm). */
+  readonly providedLinkDiameterMm?:number;
 }
 
 export interface FrameSynthesisOptions {

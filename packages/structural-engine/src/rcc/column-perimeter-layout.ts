@@ -48,6 +48,8 @@ export function buildColumnPerimeterBarCoordinates(params: {
   readonly tieDiaMm?: number;
   readonly barDiaMm: number;
   readonly totalBarCount: number;
+  readonly intermediateBarsPerDepthFace?: number;
+  readonly maximumAggregateSizeMm?: number;
 }): ColumnPerimeterBarLayout {
   const b = params.widthMm;
   const d = params.depthMm;
@@ -58,18 +60,24 @@ export function buildColumnPerimeterBarCoordinates(params: {
   const areaOne = (Math.PI * dia * dia) / 4;
 
   const centerOffset = clearCover + tieDia + dia / 2;
-  const innerB = Math.max(20, b - 2 * centerOffset);
-  const innerD = Math.max(20, d - 2 * centerOffset);
+  const innerB = b - 2 * centerOffset;
+  const innerD = d - 2 * centerOffset;
 
   const extraPairs = Math.max(0, Math.floor((count - 4) / 2));
-  let interDepth = 0;
-  let smallestPitch = Infinity;
-  for (let n = 0; n <= extraPairs; n++) {
-    const pitch = Math.max(innerB / (extraPairs - n + 1), innerD / (n + 1));
-    if (pitch < smallestPitch || (pitch === smallestPitch && d > b)) {
-      smallestPitch = pitch;
-      interDepth = n;
+  const specifiedDepthBars = params.intermediateBarsPerDepthFace;
+  let interDepth = specifiedDepthBars ?? 0;
+  if (specifiedDepthBars === undefined) {
+    let smallestPitch = Infinity;
+    for (let n = 0; n <= extraPairs; n++) {
+      const pitch = Math.max(innerB / (extraPairs - n + 1), innerD / (n + 1));
+      if (pitch < smallestPitch || (pitch === smallestPitch && d > b)) {
+        smallestPitch = pitch;
+        interDepth = n;
+      }
     }
+  }
+  if (!Number.isSafeInteger(interDepth) || interDepth < 0 || interDepth > extraPairs) {
+    throw new RangeError('Column depth-face bar count must fit the available symmetric perimeter pairs.');
   }
   const interWidth = extraPairs - interDepth;
 
@@ -79,26 +87,26 @@ export function buildColumnPerimeterBarCoordinates(params: {
   const yTop = d - centerOffset;
 
   const bars: ExplicitBarCoordinateMm[] = [
-    { barIndex: 0, xMm: Number(xLeft.toFixed(2)), yMm: Number(yBot.toFixed(2)), diaMm: dia, areaMm2: areaOne, locationRole: 'CORNER' },
-    { barIndex: 1, xMm: Number(xRight.toFixed(2)), yMm: Number(yBot.toFixed(2)), diaMm: dia, areaMm2: areaOne, locationRole: 'CORNER' },
-    { barIndex: 2, xMm: Number(xRight.toFixed(2)), yMm: Number(yTop.toFixed(2)), diaMm: dia, areaMm2: areaOne, locationRole: 'CORNER' },
-    { barIndex: 3, xMm: Number(xLeft.toFixed(2)), yMm: Number(yTop.toFixed(2)), diaMm: dia, areaMm2: areaOne, locationRole: 'CORNER' },
+    { barIndex: 0, xMm: xLeft, yMm: yBot, diaMm: dia, areaMm2: areaOne, locationRole: 'CORNER' },
+    { barIndex: 1, xMm: xRight, yMm: yBot, diaMm: dia, areaMm2: areaOne, locationRole: 'CORNER' },
+    { barIndex: 2, xMm: xRight, yMm: yTop, diaMm: dia, areaMm2: areaOne, locationRole: 'CORNER' },
+    { barIndex: 3, xMm: xLeft, yMm: yTop, diaMm: dia, areaMm2: areaOne, locationRole: 'CORNER' },
   ];
 
   for (let i = 1; i <= interWidth; i++) {
     const x = xLeft + (innerB * i) / (interWidth + 1);
     bars.push({
       barIndex: bars.length,
-      xMm: Number(x.toFixed(2)),
-      yMm: Number(yBot.toFixed(2)),
+      xMm: x,
+      yMm: yBot,
       diaMm: dia,
       areaMm2: areaOne,
       locationRole: 'BOTTOM_FACE',
     });
     bars.push({
       barIndex: bars.length,
-      xMm: Number(x.toFixed(2)),
-      yMm: Number(yTop.toFixed(2)),
+      xMm: x,
+      yMm: yTop,
       diaMm: dia,
       areaMm2: areaOne,
       locationRole: 'TOP_FACE',
@@ -109,16 +117,16 @@ export function buildColumnPerimeterBarCoordinates(params: {
     const y = yBot + (innerD * j) / (interDepth + 1);
     bars.push({
       barIndex: bars.length,
-      xMm: Number(xLeft.toFixed(2)),
-      yMm: Number(y.toFixed(2)),
+      xMm: xLeft,
+      yMm: y,
       diaMm: dia,
       areaMm2: areaOne,
       locationRole: 'LEFT_FACE',
     });
     bars.push({
       barIndex: bars.length,
-      xMm: Number(xRight.toFixed(2)),
-      yMm: Number(y.toFixed(2)),
+      xMm: xRight,
+      yMm: y,
       diaMm: dia,
       areaMm2: areaOne,
       locationRole: 'RIGHT_FACE',
@@ -130,8 +138,9 @@ export function buildColumnPerimeterBarCoordinates(params: {
   const minPitch = Math.min(pitchWidth, pitchDepth);
   const maxPitch = Math.max(pitchWidth, pitchDepth);
   const minClear = minPitch - dia;
-  // IS 456 Cl. 26.5.3.1(g): max c/c spacing along perimeter <= 300 mm; min clear spacing >= max(dia, 40mm aggregate+5 or 35mm)
-  const spacingCompliant = count === params.totalBarCount && dia > 0 && b > 2 * centerOffset && d > 2 * centerOffset && minClear >= Math.max(dia, 35) && maxPitch <= 300;
+  const requiredClearMm = Math.max(dia, 35, (params.maximumAggregateSizeMm ?? 30) + 5);
+  // IS 456 Cl. 26.3.2 and 26.5.3.1(g). Use the established 35 mm floor for preliminary column cages.
+  const spacingCompliant = count === params.totalBarCount && dia > 0 && b > 2 * centerOffset && d > 2 * centerOffset && minClear >= requiredClearMm && maxPitch <= 300;
 
   return {
     widthMm: b,

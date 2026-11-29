@@ -37,10 +37,7 @@ import {
 import { AwatifStructuralSolver, UnsupportedStructuralMethodError } from '../solver/awatif-structural-solver.js';
 import { PyNiteStructuralSolver } from '../solver/pynite-structural-solver.js';
 import { resolveCarbon4LifecycleStatus } from '../capabilities/solver-capability-registry.js';
-import {
-  buildColumnPerimeterBarCoordinates,
-  evaluateSectionsWithConcreteProperties,
-} from '../rcc/section-capacity-provider.js';
+import { evaluateSectionsWithConcreteProperties } from '../rcc/section-capacity-provider.js';
 import {
   runCompleteRccDesign,
   type CompleteRccDesignSummary,
@@ -633,27 +630,22 @@ export async function evaluateFullBuildingStructuralSystem(params: {
       }
     >();
     for (const col of rawRccDesign.columns) {
-      const key = `${col.widthMm}x${col.depthMm}|${col.concreteGrade}|${col.steelGrade}|${col.longitudinalBars.barCount}-T${col.longitudinalBars.barDiaMm}|tie:${col.lateralTies.barDiaMm}`;
+      const signed = col.signedConcurrentDemand;
+      if (!col.barLayout || !signed) continue;
+      const key = `${col.widthMm}x${col.depthMm}|${col.concreteGrade}|${col.steelGrade}|${col.longitudinalBars.barCount}-T${col.longitudinalBars.barDiaMm}|${col.barLayout.intermediateBarsPerDepthFace}|tie:${col.lateralTies.barDiaMm}`;
       const existing = groupMap.get(key);
       const dem = {
         id: col.physicalMemberId,
-        puKn: col.demandPuKn,
-        muxKnM: col.designMuxWithEccentricityAndSlendernessKnM,
-        muyKnM: col.designMuyWithEccentricityAndSlendernessKnM,
+        puKn: signed.puKn,
+        muxKnM: signed.muxDesignKnM,
+        muyKnM: signed.muyDesignKnM,
       };
       if (existing) existing.demands.push(dem);
       else groupMap.set(key, { col, demands: [dem] });
     }
 
     const batchItems = Array.from(groupMap.entries()).map(([key, { col, demands }]) => {
-      const layout = buildColumnPerimeterBarCoordinates({
-        widthMm: col.widthMm,
-        depthMm: col.depthMm,
-        clearCoverMm: 40,
-        tieDiaMm: col.lateralTies.barDiaMm,
-        barDiaMm: col.longitudinalBars.barDiaMm,
-        totalBarCount: col.longitudinalBars.barCount,
-      });
+      const layout = col.barLayout!;
       return {
         sectionId: key,
         widthMm: col.widthMm,
@@ -665,12 +657,12 @@ export async function evaluateFullBuildingStructuralSystem(params: {
       };
     });
 
-    const cpBatch = await evaluateSectionsWithConcreteProperties(batchItems, undefined, params.signal);
+    const cpBatch = batchItems.length ? await evaluateSectionsWithConcreteProperties(batchItems, undefined, params.signal) : undefined;
     const cpEvalByColId = new Map<
       string,
       { mux1: number; muy1: number; rayMux: number; rayMuy: number; util: number; outside: boolean }
     >();
-    for (const secRes of cpBatch.results) {
+    for (const secRes of cpBatch?.results ?? []) {
       for (const dev of secRes.demandEvaluations) {
         cpEvalByColId.set(dev.id, {
           mux1: dev.mux1CapacityKnM,
@@ -684,6 +676,7 @@ export async function evaluateFullBuildingStructuralSystem(params: {
     }
 
     const updatedCols = rawRccDesign.columns.map((col) => {
+      if (!col.barLayout || !col.signedConcurrentDemand) return col;
       const cp = cpEvalByColId.get(col.physicalMemberId);
       if (!cp) throw new Error(`Concrete Properties omitted the demand for ${col.physicalMemberId}.`);
       if (!Number.isFinite(cp.util)) {

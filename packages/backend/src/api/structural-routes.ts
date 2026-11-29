@@ -1,3 +1,4 @@
+import {isArchitectureClearanceReview} from '../services/architectural-beam-clearance.js';
 import {coupledFrameSectionsDxf} from '../cad/coupled-frame-sections.js';
 /**
  * Backend HTTP Routes for RH Planner's Embedded Awatif v3.4.0 Structural Engineering Engine,
@@ -29,6 +30,7 @@ import {
   type OptimizationObjectiveMode,
   isRectangularDeckReview,
   isStairBearingReview,
+  isStraightGravityAnchorageReview,
   DeckReviewError,
   type AutomaticDeckMeshRegion,
   type PhysicalDeckMeshReceipt,
@@ -170,6 +172,7 @@ function parseReviewedInputs(raw: unknown): ReviewedStructuralInputs | { error: 
   }
 
   for (const [label, value] of Object.entries({
+    maximumAggregateSizeMm:raw.maximumAggregateSizeMm,
     floorFinishKnM2: raw.floorFinishKnM2,
     masonryUnitWeightKnM3: raw.masonryUnitWeightKnM3,
     roofLiveLoadKnM2: raw.roofLiveLoadKnM2,
@@ -196,6 +199,7 @@ function parseReviewedInputs(raw: unknown): ReviewedStructuralInputs | { error: 
     ...(reviews ? { rectangularDeckReviews: reviews } : {}),
     ...(stairs ? { stairBearingReviews: stairs } : {}),
     ductileDetailingIS13920: raw.ductileDetailingIS13920 !== false,
+    maximumAggregateSizeMm:typeof raw.maximumAggregateSizeMm==='number' ? raw.maximumAggregateSizeMm : undefined,
     floorFinishKnM2: typeof raw.floorFinishKnM2 === 'number' ? raw.floorFinishKnM2 : 1.2,
     masonryUnitWeightKnM3:
       typeof raw.masonryUnitWeightKnM3 === 'number' ? raw.masonryUnitWeightKnM3 : 19.0,
@@ -396,13 +400,35 @@ export async function handleStructuralRoute(
           throw new CoupledScopeError('COUPLED_TRIAL_INPUT','Supply a physical beam and its minimum soffit elevation.');
         }
         const soffitLimit = limit && {physicalMemberId:limit.physicalMemberId as string,minimumElevationMm:limit.minimumElevationMm as number};
+        const clearance=body.architectureClearanceReview;
+        if(clearance!==undefined && (!isArchitectureClearanceReview(clearance) || clearance.architectureSha256!==receipt.architectureSha256)) {
+          throw new CoupledScopeError('COUPLED_TRIAL_INPUT','Supply valid clearance requirements for the selected architecture revision.');
+        }
+        const rawAnchorage=body.anchorageReview;
+        let anchorageReview:import('../services/coupled-beam-trials.js').BeamTrialAnchorageReview | undefined;
+        if(rawAnchorage!==undefined){
+          if(!isRecord(rawAnchorage) || rawAnchorage.architectureSha256!==receipt.architectureSha256 ||
+              typeof rawAnchorage.physicalBeamId!=='string' || typeof rawAnchorage.physicalColumnId!=='string' ||
+              (rawAnchorage.end!=='START' && rawAnchorage.end!=='END') || (rawAnchorage.face!=='top' && rawAnchorage.face!=='bottom') ||
+              !isStraightGravityAnchorageReview(rawAnchorage.review)){
+            throw new CoupledScopeError('COUPLED_TRIAL_INPUT','Supply an anchorage review for the selected architecture revision and a registered beam face and end.');
+          }
+          const joint=rawAnchorage.straightJointClearance;
+          if(joint!==undefined && (!isRecord(joint) || typeof joint.reference!=='string' || !joint.reference.trim() ||
+              typeof joint.minimumClearanceMm!=='number' || !Number.isFinite(joint.minimumClearanceMm) || joint.minimumClearanceMm<0)){
+            throw new CoupledScopeError('COUPLED_TRIAL_INPUT','The straight joint check requires a reviewed minimum clearance and reference.');
+          }
+          const straightJointClearance=joint ? {reference:joint.reference as string,minimumClearanceMm:joint.minimumClearanceMm as number} : undefined;
+          anchorageReview={architectureSha256:receipt.architectureSha256,physicalBeamId:rawAnchorage.physicalBeamId,
+            physicalColumnId:rawAnchorage.physicalColumnId,end:rawAnchorage.end,face:rawAnchorage.face,review:rawAnchorage.review,straightJointClearance};
+        }
         const controller = new AbortController();
         const cancel = ()=>controller.abort();
         response.once('close',cancel);
         try {
           const result = await compareCoupledBeamDepths(body.building as Building,parent,
             {...receipt,evaluationId:body.evaluationId} as Awaited<ReturnType<typeof solveReviewedGravity>>,
-            body.resultId,body.maxDepthMm,controller.signal,body.objective,body.maxWidthMm,body.linkSpacingIncrementMm,body.preserveDimensions,soffitLimit);
+            body.resultId,body.maxDepthMm,controller.signal,body.objective,body.maxWidthMm,body.linkSpacingIncrementMm,body.preserveDimensions,soffitLimit,clearance,anchorageReview);
           if (!controller.signal.aborted) sendJson(response,200,result);
         } finally { response.off('close',cancel); }
       } else if (action === 'case') {
@@ -434,7 +460,10 @@ export async function handleStructuralRoute(
             sendJson(response,422,{error:{code:'COUPLED_SECTION_GEOMETRY_REQUIRED',message:'Saved frame section coordinates required.'}});
             return true;
           }
-          const drawing=coupledFrameSectionsDxf(schedule as ReturnType<typeof generateFrameCandidateSchedule>,frame.beams,body.resultId,parent.snapshot.system.structuralRevision);
+          const drawing=coupledFrameSectionsDxf(schedule as ReturnType<typeof generateFrameCandidateSchedule>,frame.beams,body.resultId,parent.snapshot.system.structuralRevision,{
+            projectId:parent.snapshot.system.projectId,evaluationId:body.evaluationId,
+            architectureSha256:parent.snapshot.system.sourceArchitecturalSha256,
+          });
           response.writeHead(200,{'Content-Type':'application/dxf','Content-Disposition':`attachment; filename="preliminary-sections-${body.resultId}.dxf"`});
           response.end(drawing);
           return true;

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { AnalyticalSolveEnvelope, CoupledEvaluationSelection, SingleCaseSolveResult } from '@ai-floor-planner/structural-engine';
 
 export interface GravityReceipt {
-  trial?:{parentResultId:string;scope:string;changes:{physicalMemberId:string;reinforcement?:{barDiaMm?:number;barCount?:number;providedLinkSpacingMm?:number};previousWidthMm?:number;trialWidthMm?:number;previousDepthMm:number;trialDepthMm:number}[]};
+  trial?:{parentResultId:string;scope:string;changes:{physicalMemberId:string;reinforcement?:{barDiaMm?:number;barCount?:number;providedLinkSpacingMm?:number;providedLinkDiameterMm?:number;beamTopBars?:{barCount:number;barDiaMm:number};beamBottomBars?:{barCount:number;barDiaMm:number}};previousWidthMm?:number;trialWidthMm?:number;previousDepthMm:number;trialDepthMm:number}[]};
   projectId?:string;
   solverIdentity?:string;
   evaluationId: string;
@@ -108,6 +108,10 @@ export function SelectedGravityResult({receipt,building,onSelect}:{receipt:Gravi
   const [preserveDimensions,setPreserveDimensions] = useState(false);
   const [soffitBeamId,setSoffitBeamId] = useState('');
   const [soffitElevation,setSoffitElevation] = useState('');
+  const [clearanceReference,setClearanceReference] = useState('');
+  const [parkingClearHeight,setParkingClearHeight] = useState('');
+  const [roomClearHeight,setRoomClearHeight] = useState('');
+  const [clearanceIssues,setClearanceIssues] = useState<string[]>([]);
   const [soffitIssues,setSoffitIssues] = useState<string[]>([]);
   const [bearingIssues,setBearingIssues] = useState<string[]>([]);
   const [trialStatus,setTrialStatus] = useState('');
@@ -118,11 +122,14 @@ export function SelectedGravityResult({receipt,building,onSelect}:{receipt:Gravi
     trialController.current?.abort();
     const controller = new AbortController();
     trialController.current=controller;
-    setCandidate(undefined); setBearingIssues([]); setSoffitIssues([]); setTrialStatus(''); setTrialBusy(true);
+    setCandidate(undefined); setBearingIssues([]); setSoffitIssues([]); setClearanceIssues([]); setTrialStatus(''); setTrialBusy(true);
     try {
       const response = await fetch('/api/v1/structural/optimize',{method:'POST',signal:controller.signal,
         headers:{'Content-Type':'application/json'},body:JSON.stringify({selection:gravitySelection(projectId,receipt),
-          mode:'COUPLED_BEAM_DEPTH_TRIAL',building,objective,preserveDimensions,soffitLimit:soffitBeamId ? {physicalMemberId:soffitBeamId,minimumElevationMm:Number(soffitElevation)} : undefined,linkSpacingIncrementMm:Number(linkSpacingIncrement),maxWidthMm:widthLimit ? Number(widthLimit) : undefined,maxDepthMm:preserveDimensions ? 1 : Number(depthLimit)})});
+          mode:'COUPLED_BEAM_DEPTH_TRIAL',building,objective,preserveDimensions,architectureClearanceReview:(roomClearHeight || parkingClearHeight) ? {
+            architectureSha256:receipt.architectureSha256,sourceReference:clearanceReference.trim(),minimumRoomClearHeightMm:roomClearHeight ? Number(roomClearHeight) : undefined,
+            minimumParkingClearHeightMm:parkingClearHeight ? Number(parkingClearHeight) : undefined,
+          } : undefined,soffitLimit:soffitBeamId ? {physicalMemberId:soffitBeamId,minimumElevationMm:Number(soffitElevation)} : undefined,linkSpacingIncrementMm:Number(linkSpacingIncrement),maxWidthMm:widthLimit ? Number(widthLimit) : undefined,maxDepthMm:preserveDimensions ? 1 : Number(depthLimit)})});
       const data = await response.json();
       if (!response.ok) throw new Error(data.error?.message ?? 'Coupled trial failed.');
       if (!controller.signal.aborted) {
@@ -136,8 +143,11 @@ export function SelectedGravityResult({receipt,building,onSelect}:{receipt:Gravi
           if(check && !check.passed) clearanceFailures.push(`${trial.alternative}: ${check.physicalMemberId}, soffit ${check.actualElevationMm ?? 'unavailable'} mm, minimum ${check.minimumElevationMm} mm.`);
         }
         setSoffitIssues(clearanceFailures);
+        setClearanceIssues((data.trials ?? []).flatMap((trial:{alternative:string;architectureClearance?:{status:string}})=>
+          trial.architectureClearance && trial.architectureClearance.status!=='PASSED'
+            ? [trial.alternative+' · '+trial.architectureClearance.status.replaceAll('_',' ')] : []));
         setCandidate(data.receipt);
-        setTrialStatus(data.receipt ? 'A revised gravity frame and pad candidate is available for review.' : 'No trial satisfied the gravity frame and pad checks.');
+        setTrialStatus(data.receipt ? 'A revised gravity frame and pad candidate is available for review.' : 'No trial satisfied the applicable gravity, pad and reviewed clearance checks.');
       }
     } catch (error) { if (!controller.signal.aborted) setTrialStatus(String(error)); }
     finally { if (!controller.signal.aborted) setTrialBusy(false); }
@@ -235,18 +245,26 @@ export function SelectedGravityResult({receipt,building,onSelect}:{receipt:Gravi
           </select></label>
           {soffitBeamId && <label>Minimum soffit elevation (mm, model datum) <input type="number" value={soffitElevation} disabled={trialBusy}
             onChange={event=>{setSoffitElevation(event.target.value);setCandidate(undefined);}}/></label>}
+          <label>Reviewed minimum room clear height (mm) <input type="number" min="1" value={roomClearHeight}
+            disabled={trialBusy} onChange={event=>{setRoomClearHeight(event.target.value);setCandidate(undefined);}}/></label>
+          <label>Reviewed minimum parking clear height (mm) <input type="number" min="1" value={parkingClearHeight}
+            disabled={trialBusy} onChange={event=>{setParkingClearHeight(event.target.value);setCandidate(undefined);}}/></label>
+          {(roomClearHeight || parkingClearHeight) && <label>Architectural clearance review reference <input value={clearanceReference} disabled={trialBusy}
+            onChange={event=>{setClearanceReference(event.target.value);setCandidate(undefined);}}/></label>}
           <label>Compare qualifying candidates by <select value={objective} disabled={trialBusy}
             onChange={event=>{setObjective(event.target.value);setCandidate(undefined);}}>
             <option value="MIN_CONCRETE">Added beam concrete</option><option value="MIN_FRAME_STEEL">Frame cut steel</option></select></label>
-          <button type="button" disabled={trialBusy || (!preserveDimensions && Number(depthLimit)<=0) || Number(linkSpacingIncrement)<1 || Number(linkSpacingIncrement)>100 || Boolean(soffitBeamId && !soffitElevation.trim())} onClick={compareDepths}>Reanalyze frame candidates</button>
+          <button type="button" disabled={trialBusy || (!preserveDimensions && Number(depthLimit)<=0) || Number(linkSpacingIncrement)<1 || Number(linkSpacingIncrement)>100 || Boolean(soffitBeamId && !soffitElevation.trim()) || Boolean((roomClearHeight || parkingClearHeight) && !clearanceReference.trim()) || Boolean(roomClearHeight && Number(roomClearHeight)<=0) || Boolean(parkingClearHeight && Number(parkingClearHeight)<=0)} onClick={compareDepths}>Reanalyze frame candidates</button>
           {trialBusy && <button onClick={()=>{trialController.current?.abort();setTrialBusy(false);}}>Cancel trials</button>}
           {trialStatus && <p role="status">{trialStatus}</p>}
+          {clearanceIssues.length>0 && <details><summary>Architectural clearance results</summary>
+            <ul>{clearanceIssues.map(issue=><li key={issue}>{issue}</li>)}</ul></details>}
           {soffitIssues.length>0 && <details><summary>Trials below the reviewed soffit limit</summary>
             <ul>{soffitIssues.map(issue=><li key={issue}>{issue}</li>)}</ul></details>}
           {bearingIssues.length>0 && <details><summary>Trials requiring bearing details</summary>
             <ul>{bearingIssues.map(issue=><li key={issue}>{issue}</li>)}</ul></details>}
           {candidate?.trial && <><ul>{candidate.trial.changes.map(change=><li key={change.physicalMemberId}>
-            {change.physicalMemberId}: {change.previousWidthMm} × {change.previousDepthMm} to {change.trialWidthMm} × {change.trialDepthMm} mm{change.reinforcement?.barCount && ` · ${change.reinforcement.barCount} bars of ${change.reinforcement.barDiaMm} mm (beam face or column perimeter)`}{change.reinforcement?.providedLinkSpacingMm && ` · links at ${change.reinforcement.providedLinkSpacingMm} mm`}</li>)}</ul>
+            {change.physicalMemberId}: {change.previousWidthMm} × {change.previousDepthMm} to {change.trialWidthMm} × {change.trialDepthMm} mm{change.reinforcement?.beamTopBars && ` · top ${change.reinforcement.beamTopBars.barCount}-T${change.reinforcement.beamTopBars.barDiaMm}`}{change.reinforcement?.beamBottomBars && ` · bottom ${change.reinforcement.beamBottomBars.barCount}-T${change.reinforcement.beamBottomBars.barDiaMm}`}{!change.reinforcement?.beamTopBars && change.reinforcement?.barCount && ` · ${change.reinforcement.barCount} bars of ${change.reinforcement.barDiaMm} mm (beam face or column perimeter)`}{change.reinforcement?.providedLinkSpacingMm && ` · links at ${change.reinforcement.providedLinkSpacingMm} mm${change.reinforcement.providedLinkDiameterMm ? ' (T'+change.reinforcement.providedLinkDiameterMm+')' : ''}`}</li>)}</ul>
             <button onClick={()=>onSelect(candidate)}>Select revised gravity evaluation</button></>}
         </section>}
       <p>Whole-building drawing, reinforcement, quantity, assistant and optimization services are unavailable for this coupled result.</p>

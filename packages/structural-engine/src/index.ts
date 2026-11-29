@@ -27,3 +27,7 @@ export type {
 } from './worker/structural-solver.worker.js';
 
 export type { AutomaticDeckMeshRegion, PhysicalDeckMeshProposal, PhysicalDeckMeshReceipt } from './types/physical-deck-mesh.js';
+export * from './detailing/straight-gravity-anchorage.js';
+export * from './detailing/joint-bar-clearance.js';
+export * from './detailing/column-gravity-restraint.js';
+export * from './rcc/vertical-link-candidates.js';
