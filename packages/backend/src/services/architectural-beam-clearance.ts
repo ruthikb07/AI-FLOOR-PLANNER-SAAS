@@ -17,7 +17,7 @@ type Status = 'PASSED' | 'FAILED' | 'NOT_VERIFIED';
 type CheckKind = 'BEAM_GEOMETRY' | 'ROOM_HEIGHT' | 'CORRIDOR_HEIGHT' | 'STAIR_HEADROOM' |
   'PARKING_HEIGHT' | 'DOOR_OPENING' | 'WINDOW_OPENING' | 'LIFT_SHAFT' | 'SERVICE_SHAFT' | 'SERVICE_RESERVATION';
 
-interface ServiceReservation {
+export interface ServiceReservation {
   readonly floorId: string;
   readonly roomId: string;
   readonly lowerElevationAboveFloorMm: number;
@@ -31,7 +31,7 @@ export type ArchitectureClearanceReview = Readonly<Partial<Record<HeightInput, n
   readonly serviceReservations?: readonly ServiceReservation[];
 };
 
-interface ClearanceCheck {
+export interface ClearanceCheck {
   readonly status: Status;
   readonly kind: CheckKind;
   readonly physicalMemberId: string;
