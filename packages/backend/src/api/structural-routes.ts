@@ -1,3 +1,4 @@
+import {coupledGravityPdf} from '../services/coupled-gravity-pdf.js';
 import {isArchitectureClearanceReview} from '../services/architectural-beam-clearance.js';
 import {coupledFrameSectionsDxf} from '../cad/coupled-frame-sections.js';
 /**
@@ -339,7 +340,7 @@ export async function handleStructuralRoute(
     }
     const format = typeof body.format === 'string' ? body.format.toLowerCase() : 'dxf';
     const query = typeof body.query === 'string' ? body.query.trim() : '';
-    if (action === 'drawings' && !['dxf', 'ifc', 'pdf', 'bbs_csv', 'csv', 'json', 'frame_bbs_csv','frame_sections_dxf'].includes(format)) {
+    if (action === 'drawings' && !['dxf', 'ifc', 'pdf', 'bbs_csv', 'csv', 'json', 'frame_bbs_csv','frame_sections_dxf','coupled_gravity_pdf'].includes(format)) {
       sendJson(response, 400, { error: { code: 'UNSUPPORTED_FORMAT', message: "Use 'dxf', 'ifc', 'pdf', 'bbs_csv', or 'json'." } });
       return true;
     }
@@ -446,12 +447,32 @@ export async function handleStructuralRoute(
           typeof memberId === 'string' && (item.physicalMemberId === memberId || item.footingId === memberId));
         if (!record) sendJson(response,404,{error:{code:'STRUCTURAL_MEMBER_NOT_FOUND',message:'Member design unavailable in this coupled evaluation.'}});
         else sendJson(response,200,{evaluationId:body.evaluationId,resultId:body.resultId,record});
-      } else if (action === 'drawings' && (format === 'frame_bbs_csv' || format==='frame_sections_dxf')) {
+      } else if (action === 'drawings' && (format === 'frame_bbs_csv' || format==='frame_sections_dxf' || format==='coupled_gravity_pdf')) {
         const schedule = isRecord(receipt.frameDesign) && receipt.frameDesign.schedule;
         if (!isRecord(schedule) || schedule.scope !== 'PRELIMINARY_GRAVITY_FRAME_ONLY' ||
             !Array.isArray(schedule.bbsEntries) || !isRecord(schedule.quantities) ||
             !isRecord(schedule.quantities.massReconciliationAudit) || schedule.quantities.massReconciliationAudit.isReconciled !== true) {
           sendJson(response,422,{error:{code:'COUPLED_FRAME_SCHEDULE_UNAVAILABLE',message:'Reconciled coupled frame reinforcement records are required.'}});
+          return true;
+        }
+        if(format==='coupled_gravity_pdf'){
+          const frame=receipt.frameDesign;
+          if(!isRecord(frame) || !Array.isArray(frame.beams) || !Array.isArray(frame.columns)){
+            sendJson(response,422,{error:{code:'COUPLED_FRAME_SCHEDULE_UNAVAILABLE',message:'Saved coupled member checks are required.'}});
+            return true;
+          }
+          const pdf=await coupledGravityPdf({
+            projectId:parent.snapshot.system.projectId,evaluationId:body.evaluationId,resultId:body.resultId,
+            architectureSha256:parent.snapshot.system.sourceArchitecturalSha256,structuralRevision:parent.snapshot.system.structuralRevision,
+            solver:String(receipt.solverIdentity ?? 'Unavailable'),beams:frame.beams,columns:frame.columns,
+            schedule:schedule as ReturnType<typeof generateFrameCandidateSchedule>,
+            foundationStatus:isRecord(receipt.foundation) ? String(receipt.foundation.status) : 'Unavailable',
+            slabCount:Array.isArray(receipt.slabLoadLedger) ? receipt.slabLoadLedger.length : 0,
+            padChecks:isRecord(receipt.foundation) && Array.isArray(receipt.foundation.footings) ? receipt.foundation.footings : [],
+          });
+          response.writeHead(200,{'Content-Type':'application/pdf',
+            'Content-Disposition':`attachment; filename="coupled-gravity-${body.resultId}.pdf"`});
+          response.end(Buffer.from(pdf));
           return true;
         }
         if(format==='frame_sections_dxf'){
@@ -482,7 +503,7 @@ export async function handleStructuralRoute(
       }
       return true;
     }
-    if ((format === 'frame_bbs_csv' || format==='frame_sections_dxf') && action === 'drawings') {
+    if ((format === 'frame_bbs_csv' || format==='frame_sections_dxf' || format==='coupled_gravity_pdf') && action === 'drawings') {
       sendJson(response,422,{error:{code:'COUPLED_REFERENCE_REQUIRED',message:'Select a saved coupled gravity result for the frame-only schedule.'}});
       return true;
     }

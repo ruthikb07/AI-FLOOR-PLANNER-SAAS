@@ -1,3 +1,4 @@
+import {PDFDocument} from 'pdf-lib';
 import * as acad from '@node-projects/acad-ts';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import type { Server } from 'node:http';
@@ -120,6 +121,16 @@ it('reloads an optimized coupled result through HTTP, checks revision identity, 
     }, 0);
     expect(rows.length).toBeGreaterThan(0);
     expect(independentlyMeasuredMassKg).toBeCloseTo(Number(total[header.indexOf('TOTAL_CUT_MASS_KG')]), 2);
+    const pdf = await backend.post('drawings',{format:'coupled_gravity_pdf',selection});
+    expect(pdf.status).toBe(200);
+    expect(pdf.headers.get('content-type')).toBe('application/pdf');
+    const report = await PDFDocument.load(await pdf.arrayBuffer());
+    expect(report.getSubject()).toBe(selected.resultId);
+    expect(report.getKeywords()).toContain(selected.evaluationId);
+    expect(report.getKeywords()).toContain(architectureSha256);
+    expect(report.getPageCount()).toBeGreaterThan(0);
+    const stalePdf = await backend.post('drawings',{format:'coupled_gravity_pdf',selection:{...selection,structuralRevision:-1}});
+    expect(stalePdf.status).toBe(409);
     const dxf = await backend.post('drawings', { format: 'frame_sections_dxf', selection });
     expect(dxf.status).toBe(200);
     const document = new acad.DxfReader(Buffer.from(await dxf.arrayBuffer())).read();

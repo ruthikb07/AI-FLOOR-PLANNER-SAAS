@@ -94,6 +94,11 @@ for (const scenario of ['sections','longitudinal','links','column','combined'] a
     expect(dxf).toContain(result.receipt.resultId);
     expect(dxf).toContain('LONGITUDINAL-STEEL');
     expect(dxf).toContain('CIRCLE');
+    const pdfDownload=page.waitForEvent('download');
+    await page.getByRole('button',{name:'Download preliminary gravity report (PDF)'}).click();
+    const pdfFile=await pdfDownload;
+    expect(pdfFile.suggestedFilename()).toContain(result.receipt.resultId);
+    expect((await readFile((await pdfFile.path())!)).subarray(0,5).toString()).toBe('%PDF-');
   }
   expect(csv).toContain('TOTAL_RECONCILED');
 });

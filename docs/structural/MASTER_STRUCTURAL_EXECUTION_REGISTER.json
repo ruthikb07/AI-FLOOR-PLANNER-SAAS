@@ -44,6 +44,12 @@
     "performanceFollowup": "The 5500dc2 Windows empty and first partially populated cache runs both hit the unchanged 600-second timeout. A later accumulated-cache retry completed in 217.75 seconds end to end. Bounded exact fiber action reuse matched 20- and 36-point upstream contours bit for bit in four focused tests and reduced CPU time by 12.5 percent on its sample. An empty-cache run with exact reuse and the prior pitch defaults still timed out. The 300-second gate applies to fresh caches and remains open.",
     "unsupported": "Mixed diameters within a beam face, independently curtailed support bars, approved hook or lap geometry, full joint congestion or joint shear and ductile confinement, wider coupled slab and lateral methods, real-project connection and soils evidence, and professional structural approval."
   },
+  "finalMasterContinuation": {
+    "baselineCommit": "610ae5213e9867ce0d06488bad644e63814516ec",
+    "baselinePerformance": "Windows G+5 at 610ae52 took 621.49 seconds end to end cold and 40.00 seconds warm, with identical engineering outputs across five load cases and 18 combinations. Cold acceptance remains below 300 seconds.",
+    "scope": "Preliminary coupled gravity. The saved-result PDF reports revision identity, beam and column reinforcement, gross member volume by category and reported preliminary pad checks. Gross frame volumes precede overlap deductions and exclude slab and foundation concrete.",
+    "omissions": "Coupled IFC, verified fabrication details, full joint strength and ductile confinement, advanced slab and lateral design, real-project inputs and professional approval remain separately gated."
+  },
   "selectedCoupledResultCheckpoint": {
     "status": "PARTIAL",
     "verified": "The synthetic two-storey production Chromium workflow reopened the same coupled result after leaving Structural CAD, graphed local shear, exposed nodal displacement selection, disabled conventional drawing preview and compared downloaded JSON with the server-held receipt. Three physical-deck HTTP regressions and four CAD workspace tests passed.",
