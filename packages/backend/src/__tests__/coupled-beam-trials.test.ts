@@ -25,7 +25,7 @@ it('rebuilds stiffness and dead load for deficient physical beams in a synthetic
     const sectionOverrides = Object.fromEntries(model.memberMetadata.filter(m=>m.category==='BEAM' && m.clearSpanOrHeightMm>3000)
       .map(m=>[m.elementId,{widthMm:230,depthMm:150}]));
     expect(Object.keys(sectionOverrides).length).toBeGreaterThan(0);
-    const snapshot = await new StructuralAnalysisEngine().analyzeReviewedBuilding(building,inputs,{synthesisOptions:{sectionOverrides}});
+    const snapshot = await new StructuralAnalysisEngine().analyzeReviewedBuilding(building,inputs,{sectionCapacityBackend:'RH_IS456_ANALYTICAL',synthesisOptions:{sectionOverrides}});
     const parent = {snapshot,inputs,name:building.name,analysisOptions:{sectionOverrides}};
     const evaluationId = await saveEvaluation(parent);
     const signal = new AbortController().signal;
@@ -34,12 +34,9 @@ it('rebuilds stiffness and dead load for deficient physical beams in a synthetic
     if (before.frameDesign.status!=='PRELIMINARY_COUPLED_FRAME_CANDIDATES') throw new Error(before.frameDesign.reason);
     const deficient = before.frameDesign.beams.filter(member=>member.status==='FAILED');
     expect(deficient.length).toBe(4);
-    const subunit = deficient.filter(member=>member.maxUtilization<1);
-    expect(subunit).toHaveLength(2);
-    for (const beam of subunit) {
-      expect(beam.ruleChecks.filter(check=>check.status==='FAILED').map(check=>check.ruleId)).toEqual(['IS456-BEAM-FLEXURE']);
-      expect(beam.topBarsSupport.clearSpacingFeasible).toBe(true);
-      expect(beam.demandHoggingMuKnM).toBeGreaterThan(beam.muLimKnM);
+    for(const beam of deficient){
+      expect(beam.ruleChecks.some(check=>check.ruleId==='IS456-BEAM-FLEXURE' && check.status==='FAILED')).toBe(true);
+      expect(beam.flexureHogging?.utilization).toBeGreaterThan(1);
     }
     const parentResultId = await saveCoupledReceipt(evaluationId,before);
     const result = await compareCoupledBeamDepths(building,parent,before,parentResultId,550,signal,'MIN_CONCRETE',350);
@@ -48,11 +45,16 @@ it('rebuilds stiffness and dead load for deficient physical beams in a synthetic
     const beam=snapshot.system.physicalModel.beams.find(item=>item.physicalMemberId===deficient[0]!.physicalMemberId)!;
     const constrained=await compareCoupledBeamDepths(building,parent,before,parentResultId,550,signal,'MIN_CONCRETE',350,25,false,{
       physicalMemberId:beam.physicalMemberId,minimumElevationMm:beam.topElevationMm-350,
-    });
+    },{architectureSha256:canonicalBuildingHash(building),sourceReference:'Synthetic confirmed parking clearance surface',
+      minimumParkingClearHeightMm:2750});
     const deep=constrained.trials.find(trial=>trial.alternative==='MAX_DEPTH')!;
     expect(deep).toMatchObject({qualified:false,failedMembers:[],padChecksPassed:true,soffitCheck:{
       passed:false,actualElevationMm:beam.topElevationMm-550,
     }});
+    expect(deep.architectureClearance?.status).toBe('FAILED');
+    expect(deep.architectureClearance?.checks).toEqual(expect.arrayContaining([expect.objectContaining({
+      kind:'PARKING_HEIGHT',actualClearHeightMm:2550,minimumClearHeightMm:2750,status:'FAILED',
+    })]));
     expect(constrained.status).toBe('PRELIMINARY_GRAVITY_CANDIDATE');
     expect(constrained.trials[constrained.receipt!.trial.selectedIndex]?.soffitCheck?.passed).toBe(true);
     const rejected = await compareCoupledBeamDepths(building,parent,before,parentResultId,151,signal);
@@ -98,7 +100,7 @@ it.each(['longitudinal','links','column','combined'])('rechecks deficient %s rei
     const targets=system.memberMetadata.filter(m=>((kind==='column' || kind==='combined') && m.category==='COLUMN') || (kind!=='column' && m.category==='BEAM' && m.clearSpanOrHeightMm>3000));
     const sectionOverrides=Object.fromEntries(targets.map(m=>[m.elementId,m.category==='COLUMN' ? {widthMm:m.widthMm,depthMm:m.depthMm} : {widthMm:250,depthMm:350}]));
     const rebarOverrides=Object.fromEntries(targets.map(m=>[m.elementId,m.category==='COLUMN' ? {barDiaMm:12,barCount:4} : (kind==='links' || (kind==='combined' && m.floorId==='stilt')) ? {barDiaMm:16,barCount:2,providedLinkSpacingMm:450} : {barDiaMm:8,barCount:2}]));
-    const snapshot=await new StructuralAnalysisEngine().analyzeReviewedBuilding(building,inputs,{synthesisOptions:{sectionOverrides,rebarOverrides}});
+    const snapshot=await new StructuralAnalysisEngine().analyzeReviewedBuilding(building,inputs,{sectionCapacityBackend:'RH_IS456_ANALYTICAL',synthesisOptions:{sectionOverrides,rebarOverrides}});
     const parent={snapshot,inputs,name:building.name,rebarOverrides,analysisOptions:{sectionOverrides}};
     const evaluationId=await saveEvaluation(parent);
     const signal=new AbortController().signal;
@@ -108,6 +110,26 @@ it.each(['longitudinal','links','column','combined'])('rechecks deficient %s rei
     expect(result.status,JSON.stringify(result.trials)).toBe('PRELIMINARY_GRAVITY_CANDIDATE');
     const trial=result.trials[result.receipt!.trial.selectedIndex]!;
     expect(trial.alternative).toBe(kind==='combined' ? 'COORDINATED_REINFORCEMENT' : kind==='column' ? 'COLUMN_PERIMETER_CAGE' : kind==='links' ? 'TRANSVERSE_LINKS' : 'LONGITUDINAL_BARS');
+    if(kind==='links'){
+      const diameterTrial=result.trials.find(option=>option.alternative==='TRANSVERSE_LINK_DIAMETER');
+      expect(diameterTrial?.changes.every(change=>change.reinforcement?.providedLinkDiameterMm===10)).toBe(true);
+      expect(diameterTrial?.qualified).toBe(true);
+      const beam=snapshot.system.physicalModel.beams.find(item=>item.physicalMemberId===trial.changes[0]!.physicalMemberId)!;
+      const column=snapshot.system.physicalModel.columns.find(item=>item.endAnalyticalNodeIndex===beam.startAnalyticalNodeIndex)!;
+      const anchored=await compareCoupledBeamDepths(building,parent,before,id,350,signal,'MIN_CONCRETE',400,50,true,undefined,undefined,{
+        architectureSha256:snapshot.system.sourceArchitecturalSha256,physicalBeamId:beam.physicalMemberId,
+        physicalColumnId:column.physicalMemberId,end:'START',face:'bottom',
+        review:{reference:'Synthetic straight embedment review',standard:'IS 456:2000',designBasis:'ORDINARY_GRAVITY_LIMIT_STATE',
+          connection:'MONOLITHIC_AT_CRITICAL_SUPPORT_FACE',barType:'UNCOATED_UNBUNDLED_IS1786',
+          stress:{state:'TENSION',magnitudeMPa:435},coverMm:{farEnd:40,sides:0,top:0,bottom:0}},
+      });
+      expect(anchored.status).toBe('NO_QUALIFYING_GRAVITY_CANDIDATE');
+      const first=anchored.trials.find(option=>option.alternative==='TRANSVERSE_LINKS')!;
+      expect(first.anchorageStatus).toBe('FAILED');
+      expect(first.anchorageChecks).toEqual(expect.arrayContaining([expect.objectContaining({
+        status:'FAILED',reason:expect.stringContaining('shorter than the required development length'),
+      })]));
+    }
     if(kind==='combined'){
       const rules=trial.changes.flatMap(change=>change.failedChecks);
       expect(rules).toContain('IS456-BEAM-FLEXURE');
@@ -150,8 +172,12 @@ it.each(['longitudinal','links','column','combined'])('rechecks deficient %s rei
         expect(beam.stirrups.spacingMidZoneMm).toBeLessThanOrEqual(beam.maxUniformLinkSpacingMm!);
       }
       expect(beam.status).toBe('PASSED');
-      expect(beam.barLayout?.top.length).toBe(change.reinforcement?.barCount);
-      expect(beam.topBarsSupport.barDiaMm).toBe(change.reinforcement?.barDiaMm);
+      const top=change.reinforcement?.beamTopBars ?? change.reinforcement;
+      const bottom=change.reinforcement?.beamBottomBars ?? change.reinforcement;
+      expect(beam.barLayout?.top.length).toBe(top?.barCount);
+      expect(beam.topBarsSupport.barDiaMm).toBe(top?.barDiaMm);
+      expect(beam.barLayout?.bottom.length).toBe(bottom?.barCount);
+      expect(beam.bottomBarsMidspan.barDiaMm).toBe(bottom?.barDiaMm);
     }
     const evidenceDir=process.env.RH_REINFORCEMENT_EVIDENCE_DIR;
     if(evidenceDir) await writeFile(path.join(evidenceDir,'synthetic-coupled-'+kind+'.json'),JSON.stringify({

@@ -6,7 +6,7 @@
  * 1. RCC Beams, Cantilevers & Plinth/Tie Beams (`IS 456:2000 Cl. 23.2.1, 26.2, 26.5.1, 29.1, 38, 40, 41` & `IS 13920:2016 Cl. 6`):
  *    - Explicit Deep-Beam Scope Guard (`IS 456 Cl. 29.1`): marks `L/D < 2.0` (simply supported/cantilever) or `< 2.5` (continuous)
  *      as `UNSUPPORTED` (requiring nonlinear strut-and-tie design — never falsely passes!).
- *    - Singly & doubly reinforced flexure using exact SP-16 HYSD compression-steel stress-strain compatibility.
+ *    - Singly & doubly reinforced flexure using a plane-section equilibrium check and the HYSD design stress model.
  *    - Combined shear + torsion (`Mt`, `Ve` per Cl. 41.3 / 41.4) + IS 13920 `2d` plastic-hinge confinement hoops.
  *    - Chord-relative serviceability deflection (`L/250`) across multi-element physical spans (unpolluted by global building sway!)
  *      and root-relative cantilever droop (`L/180`) + `kt` span/effective-depth check.
@@ -18,7 +18,7 @@
  * 4. Assigns consolidated `scheduleGroupMark` (`B-G1`, `C-G1`, `S-G1`) to identical physical member designs.
  */
 
-import { buildColumnPerimeterBarCoordinates } from './column-perimeter-layout.js';
+import { buildColumnPerimeterBarCoordinates, type ColumnPerimeterBarLayout } from './column-perimeter-layout.js';
 import type { AnalyticalSolveEnvelope } from '../types/solver-types.js';
 import {
   CONCRETE_FCK_MPA,
@@ -79,7 +79,9 @@ export interface BeamRccDesignResult {
   readonly category: MemberDesignMetadata['category'];
   readonly widthMm: number;
   readonly depthMm: number;
-  readonly barLayout?: ReturnType<typeof rectangularBeamBarLayout>;
+  readonly barLayout?: BeamLongitudinalLayout;
+  readonly flexureHogging?: BeamSignedFlexureCheck;
+  readonly flexureSagging?: BeamSignedFlexureCheck;
   readonly effectiveDepthMm: number;
   readonly clearCoverMm: number;
   readonly clearSpanMm: number;
@@ -136,6 +138,16 @@ export interface ColumnRccDesignResult {
   readonly governingComboId: string;
   readonly governingAnalyticalElementId: string;
   readonly governingStationM?: number;
+  readonly signedConcurrentDemand?: {
+    readonly combinationId: string;
+    readonly analyticalElementId: string;
+    readonly stationPhysicalM: number;
+    readonly puKn: number;
+    readonly muxKnM: number;
+    readonly muyKnM: number;
+    readonly muxDesignKnM: number;
+    readonly muyDesignKnM: number;
+  };
   readonly demandPuKn: number;
   readonly demandMuxKnM: number;
   readonly demandMuyKnM: number;
@@ -159,6 +171,7 @@ export interface ColumnRccDesignResult {
     readonly utilizationRatio: number;
   };
   readonly longitudinalBars: RebarArrangement;
+  readonly barLayout?: ColumnPerimeterBarLayout;
   readonly steelPercentagePt: number;
   readonly lateralTies: StirrupArrangement;
   readonly spliceLengthMm: number;
@@ -251,22 +264,100 @@ export function hysdSteelDesignStressMPa(strainSigned: number, fy: number): numb
   return sign * fyd * (0.8 + 0.2 * (2 * t - t * t));
 }
 
-/** Symmetric beam faces with equal-diameter bars. Coordinates are measured from the left and bottom concrete faces. */
-export function rectangularBeamBarLayout(widthMm:number,depthMm:number,coverMm:number,linkDiaMm:number,barDiaMm:number,count:number) {
-  if (![widthMm,depthMm,coverMm,linkDiaMm,barDiaMm,count].every(v=>Number.isFinite(v) && v>0) ||
-      !Number.isSafeInteger(count) || count<2) return undefined;
-  const offset=coverMm+linkDiaMm+barDiaMm/2;
-  const pitch=barDiaMm+Math.max(25,barDiaMm);
-  const perLayer=Math.floor((widthMm-2*offset)/pitch)+1;
-  if (perLayer<2 || count>2*perLayer) return undefined;
-  const bottom:{xMm:number;yMm:number}[]=[];
-  for (let first=0;first<count;first+=perLayer) {
-    const n=Math.min(perLayer,count-first),yMm=offset+(first===0 ? 0 : pitch);
-    if (depthMm-2*yMm<pitch) return undefined;
-    for(let j=0;j<n;j++) bottom.push({xMm:n===1 ? widthMm/2 : offset+j*(widthMm-2*offset)/(n-1),yMm});
-  }
-  const centroidMm=bottom.reduce((sum,point)=>sum+point.yMm,0)/count;
-  return {bottom,top:bottom.map(point=>({...point,yMm:depthMm-point.yMm})),centroidMm,effectiveDepthMm:depthMm-centroidMm};
+interface BeamFaceBars {
+  readonly barDiaMm: number;
+  readonly barCount: number;
+}
+
+export interface BeamLongitudinalBar {
+  readonly xMm: number;
+  readonly yMm: number;
+  readonly diaMm: number;
+}
+
+export interface BeamLongitudinalLayout {
+  readonly top: readonly BeamLongitudinalBar[];
+  readonly bottom: readonly BeamLongitudinalBar[];
+  readonly topCentroidFromTopMm: number;
+  readonly bottomCentroidFromBottomMm: number;
+  readonly effectiveDepthHoggingMm: number;
+  readonly effectiveDepthSaggingMm: number;
+  /** Compatibility aliases for callers of the original symmetric layout. */
+  readonly centroidMm: number;
+  readonly effectiveDepthMm: number;
+}
+
+interface BeamFaceLayout {
+  readonly arrangement: RebarArrangement;
+  readonly bars: readonly BeamLongitudinalBar[];
+  readonly rows: readonly { readonly depthMm: number; readonly areaMm2: number }[];
+  readonly centroidMm: number;
+  readonly innermostEdgeMm: number;
+}
+
+interface BeamCageGeometry {
+  readonly widthMm: number;
+  readonly depthMm: number;
+  readonly clearCoverMm: number;
+  readonly stirrupDiaMm: number;
+  readonly maxAggregateSizeMm?: number;
+}
+
+function buildBeamFaceLayout(geometry: BeamCageGeometry, face: BeamFaceBars): BeamFaceLayout | undefined {
+  const {widthMm, depthMm, clearCoverMm, stirrupDiaMm, maxAggregateSizeMm} = geometry;
+  const {barDiaMm: dia, barCount: count} = face;
+  if (![widthMm, depthMm, clearCoverMm, stirrupDiaMm, dia].every(v => Number.isFinite(v) && v > 0) ||
+      !Number.isSafeInteger(count) || count < 2) return undefined;
+  const offset = clearCoverMm + stirrupDiaMm + dia / 2;
+  // Preserve the preliminary 25 mm floor when no reviewed aggregate is supplied.
+  const pitch = dia + Math.max(dia, 25, (maxAggregateSizeMm ?? 20) + 5);
+  const maxOuterCount = Math.floor((widthMm - 2 * offset) / pitch) + 1;
+  let outerCount = Math.min(maxOuterCount, count);
+  // Centre odd inner rows on a vertically corresponding outer bar.
+  if (outerCount % 2 === 0 && (count - outerCount) % 2 === 1) outerCount--;
+  const innerCount = count - outerCount;
+  if (outerCount < 2 || innerCount > outerCount) return undefined;
+  const outer = Array.from({length: outerCount}, (_, i) => ({
+    xMm: offset + i * (widthMm - 2 * offset) / (outerCount - 1), yMm: offset, diaMm: dia,
+  }));
+  const sideCount = Math.floor(innerCount / 2);
+  const innerPositions = [...outer.slice(0, sideCount),
+    ...outer.slice((outerCount - 1) / 2, (outerCount - 1) / 2 + innerCount % 2),
+    ...outer.slice(outerCount - sideCount)];
+  const inner = innerPositions.map(point => ({...point, yMm: offset + pitch}));
+  const area = barAreaMm2(dia);
+  const rows = [{depthMm: offset, areaMm2: outerCount * area}];
+  if (innerCount > 0) rows.push({depthMm: offset + pitch, areaMm2: innerCount * area});
+  return {
+    arrangement: {
+      barCount: count, barDiaMm: dia, layers: rows.length, areaProvidedMm2: count * area, clearSpacingFeasible: true,
+      label: `${count}-T${dia}${innerCount > 0 ? ' (2 layers)' : ''} (${Math.round(count * area)} mm²)`,
+    },
+    bars: [...outer, ...inner], rows,
+    centroidMm: rows.reduce((sum, row) => sum + row.areaMm2 * row.depthMm, 0) / (count * area),
+    innermostEdgeMm: rows.at(-1)!.depthMm + dia / 2,
+  };
+}
+
+function joinBeamFaceLayouts(geometry: BeamCageGeometry, top: BeamFaceLayout, bottom: BeamFaceLayout): BeamLongitudinalLayout | undefined {
+  const {depthMm, maxAggregateSizeMm} = geometry;
+  const betweenFaces = depthMm - top.innermostEdgeMm - bottom.innermostEdgeMm;
+  if (betweenFaces < Math.max(25, top.arrangement.barDiaMm, bottom.arrangement.barDiaMm, (maxAggregateSizeMm ?? 20) * 2 / 3)) return undefined;
+  const effectiveDepthHoggingMm = depthMm - top.centroidMm;
+  const effectiveDepthSaggingMm = depthMm - bottom.centroidMm;
+  return {
+    top: top.bars.map(point => ({...point, yMm: depthMm - point.yMm})), bottom: bottom.bars,
+    topCentroidFromTopMm: top.centroidMm, bottomCentroidFromBottomMm: bottom.centroidMm,
+    effectiveDepthHoggingMm, effectiveDepthSaggingMm,
+    centroidMm: bottom.centroidMm, effectiveDepthMm: Math.min(effectiveDepthHoggingMm, effectiveDepthSaggingMm),
+  };
+}
+
+/** Symmetric legacy entry point. Coordinates are measured from the left and bottom concrete faces. */
+export function rectangularBeamBarLayout(widthMm: number, depthMm: number, coverMm: number, linkDiaMm: number, barDiaMm: number, count: number) {
+  const geometry = {widthMm, depthMm, clearCoverMm: coverMm, stirrupDiaMm: linkDiaMm};
+  const face = buildBeamFaceLayout(geometry, {barDiaMm, barCount: count});
+  return face && joinBeamFaceLayouts(geometry, face, face);
 }
 
 export function selectBeamBars(
@@ -415,6 +506,182 @@ function concreteDesignStressMPa(eps: number, fck: number): number {
   return peak * (2 * r - r * r);
 }
 
+interface BeamDirectionalResistance {
+  readonly effectiveDepthMm: number;
+  readonly compressionCentroidDepthMm: number | null;
+  readonly neutralAxisDepthMm: number | null;
+  readonly limitingNeutralAxisDepthMm: number;
+  readonly tensionCentroidStrain: number | null;
+  readonly forceResidualN: number | null;
+  readonly compressionSteelForceKn: number | null;
+  readonly momentResistanceKnM: number | null;
+  readonly singlyReinforcedLimitKnM: number;
+  readonly utilization: number;
+}
+
+interface BeamMomentLocation {
+  readonly combinationId: string;
+  readonly analyticalElementId: string;
+  readonly stationPhysicalM: number;
+  readonly signedMomentKnM: number;
+}
+
+export interface BeamSignedFlexureCheck extends BeamDirectionalResistance {
+  readonly demandKnM: number;
+  readonly governingStation?: BeamMomentLocation;
+}
+
+interface BeamCageDesignInput extends BeamCageGeometry {
+  readonly concreteGrade: ConcreteGrade;
+  readonly steelGrade: SteelGrade;
+  /** Nonnegative magnitudes, with independent direction-specific checks. */
+  readonly demandHoggingKnM: number;
+  readonly demandSaggingKnM: number;
+  readonly ductileDetailing?: boolean;
+  readonly topBars?: BeamFaceBars;
+  readonly bottomBars?: BeamFaceBars;
+}
+
+function evaluateBeamDirection(input: BeamCageDesignInput, tension: BeamFaceLayout | undefined,
+  compression: BeamFaceLayout | undefined, demandKnM: number): BeamDirectionalResistance {
+  const {widthMm, depthMm, concreteGrade, steelGrade} = input;
+  const fck = CONCRETE_FCK_MPA[concreteGrade];
+  const fy = STEEL_FY_MPA[steelGrade];
+  const effectiveDepthMm = tension ? depthMm - tension.centroidMm : Math.max(1, depthMm - input.clearCoverMm - input.stirrupDiaMm - 8);
+  const compressionCentroidDepthMm = compression?.centroidMm ?? null;
+  const limitingNeutralAxisDepthMm = is456XuMaxOverD(steelGrade) * effectiveDepthMm;
+  const singlyReinforcedLimitKnM = is456MuLimFactor(steelGrade) * fck * widthMm * effectiveDepthMm ** 2 / 1e6;
+  if (!tension || !compression) return {
+    effectiveDepthMm, compressionCentroidDepthMm,
+    limitingNeutralAxisDepthMm, singlyReinforcedLimitKnM,
+    neutralAxisDepthMm: null, tensionCentroidStrain: null, forceResidualN: null,
+    compressionSteelForceKn: null, momentResistanceKnM: null, utilization: 1.08,
+  };
+
+  const tensionRows = tension.rows.map(row => ({...row, depthMm: depthMm - row.depthMm}));
+  const rows = [...compression.rows, ...tensionRows];
+  const strainAt = (barDepthMm: number, xuMm: number) => 0.0035 * (1 - barDepthMm / xuMm);
+  const steelForceAt = (row: BeamFaceLayout['rows'][number], xuMm: number) => {
+    const strain = strainAt(row.depthMm, xuMm);
+    // The 0.36 fck b xu block includes concrete displaced by compressed bars.
+    return row.areaMm2 * (hysdSteelDesignStressMPa(strain, fy) - concreteDesignStressMPa(strain, fck));
+  };
+  const stressBlockForcePerMm = 0.36 * fck * widthMm;
+  const axialForceAt = (xuMm: number) => rows.reduce((force, row) => force + steelForceAt(row, xuMm),
+    stressBlockForcePerMm * xuMm);
+  // With neutral axis at either section edge, total force brackets pure bending equilibrium.
+  let low = 0;
+  let high = depthMm;
+  for (let iteration = 0; iteration < 40; iteration++) {
+    const mid = (low + high) / 2;
+    if (axialForceAt(mid) < 0) low = mid;
+    else high = mid;
+  }
+  const neutralAxisDepthMm = (low + high) / 2;
+  const concreteMomentNmm = stressBlockForcePerMm * neutralAxisDepthMm * (0.42 * neutralAxisDepthMm);
+  const resistanceNmm = -rows.reduce((moment, row) => moment + steelForceAt(row, neutralAxisDepthMm) * row.depthMm,
+    concreteMomentNmm);
+  const nominalResistanceKnM = Math.max(0, resistanceNmm / 1e6);
+  const neutralAxisRatio = neutralAxisDepthMm / limitingNeutralAxisDepthMm;
+  // Retain the existing implementation scope limit for demand above the singly reinforced block.
+  const outsideCompressionScope = demandKnM > singlyReinforcedLimitKnM && compression.centroidMm / effectiveDepthMm > 0.25;
+  const stateAdmissible = neutralAxisRatio <= 1 && !outsideCompressionScope;
+  return {
+    effectiveDepthMm, compressionCentroidDepthMm, neutralAxisDepthMm, limitingNeutralAxisDepthMm,
+    tensionCentroidStrain: -strainAt(effectiveDepthMm, neutralAxisDepthMm),
+    forceResidualN: axialForceAt(neutralAxisDepthMm),
+    compressionSteelForceKn: compression.rows.reduce((force, row) => force + Math.max(0, steelForceAt(row, neutralAxisDepthMm)), 0) / 1000,
+    momentResistanceKnM: stateAdmissible ? nominalResistanceKnM : null,
+    singlyReinforcedLimitKnM,
+    utilization: Math.max(demandKnM / Math.max(1e-6, nominalResistanceKnM), neutralAxisRatio > 1 ? neutralAxisRatio : 0,
+      outsideCompressionScope ? 1.001 : 0),
+  };
+}
+
+function beamFaceCandidates(input: BeamCageDesignInput, override?: BeamFaceBars): BeamFaceLayout[] {
+  if (override) {
+    const layout = buildBeamFaceLayout(input, override);
+    return layout ? [layout] : [];
+  }
+  const options: BeamFaceLayout[] = [];
+  const maxSteelAreaMm2 = 0.04 * input.widthMm * input.depthMm;
+  for (const barDiaMm of STANDARD_BEAM_DIAS) {
+    const offset = input.clearCoverMm + input.stirrupDiaMm + barDiaMm / 2;
+    const pitch = barDiaMm + Math.max(25, barDiaMm, (input.maxAggregateSizeMm ?? 20) + 5);
+    const maxCount = Math.min(2 * (Math.floor((input.widthMm - 2 * offset) / pitch) + 1),
+      Math.floor(maxSteelAreaMm2 / barAreaMm2(barDiaMm)));
+    for (let barCount = 2; barCount <= maxCount; barCount++) {
+      const option = buildBeamFaceLayout(input, {barCount, barDiaMm});
+      if (option) options.push(option);
+    }
+  }
+  return options.sort((a, b) => a.arrangement.areaProvidedMm2 - b.arrangement.areaProvidedMm2);
+}
+
+function requiredBeamTensionAreaMm2(input: BeamCageDesignInput, dMm: number): number {
+  const fy = STEEL_FY_MPA[input.steelGrade];
+  const ordinary = 0.85 * input.widthMm * dMm / fy;
+  const ductile = 0.24 * Math.sqrt(CONCRETE_FCK_MPA[input.concreteGrade]) * input.widthMm * dMm / fy;
+  return input.ductileDetailing ? Math.max(ordinary, ductile) : ordinary;
+}
+
+/** Selects a continuous cage with one bar size per face and up to two vertically aligned rows per face. */
+export function designBeamLongitudinalCage(input: BeamCageDesignInput) {
+  if (!Number.isFinite(input.demandHoggingKnM) || input.demandHoggingKnM < 0 ||
+      !Number.isFinite(input.demandSaggingKnM) || input.demandSaggingKnM < 0) {
+    throw new RangeError('Beam bending magnitudes must be finite and nonnegative.');
+  }
+  if (input.maxAggregateSizeMm !== undefined && (!Number.isFinite(input.maxAggregateSizeMm) || input.maxAggregateSizeMm <= 0)) {
+    throw new RangeError('Maximum coarse aggregate size must be a finite positive distance in millimetres.');
+  }
+  const fallback = (override?: BeamFaceBars): RebarArrangement => ({
+    ...selectBeamBars(0, input.widthMm, input.clearCoverMm, input.stirrupDiaMm, 2, override),
+    clearSpacingFeasible: false,
+  });
+  const assess = (topCandidate?: BeamFaceLayout, bottomCandidate?: BeamFaceLayout) => {
+    const layout = topCandidate && bottomCandidate ? joinBeamFaceLayouts(input, topCandidate, bottomCandidate) : undefined;
+    const top = topCandidate?.arrangement ?? fallback(input.topBars);
+    const bottom = bottomCandidate?.arrangement ?? fallback(input.bottomBars);
+    const hogging = evaluateBeamDirection(input, layout ? topCandidate : undefined, layout ? bottomCandidate : undefined,
+      input.demandHoggingKnM);
+    const sagging = evaluateBeamDirection(input, layout ? bottomCandidate : undefined, layout ? topCandidate : undefined,
+      input.demandSaggingKnM);
+    const maxArea = 0.04 * input.widthMm * input.depthMm;
+    const minTop = requiredBeamTensionAreaMm2(input, hogging.effectiveDepthMm);
+    const minBottom = Math.max(requiredBeamTensionAreaMm2(input, sagging.effectiveDepthMm),
+      input.ductileDetailing ? top.areaProvidedMm2 * 0.5 : 0);
+    const utilization = Math.max(hogging.utilization, sagging.utilization, top.areaProvidedMm2 / maxArea, bottom.areaProvidedMm2 / maxArea,
+      minTop / Math.max(1, top.areaProvidedMm2), minBottom / Math.max(1, bottom.areaProvidedMm2));
+    const passes = Boolean(layout) && hogging.momentResistanceKnM !== null && sagging.momentResistanceKnM !== null && utilization <= 1;
+    return {layout, top, bottom, hogging, sagging, utilization, passes};
+  };
+
+  const tops = beamFaceCandidates(input, input.topBars);
+  const bottoms = !input.topBars && !input.bottomBars ? tops : beamFaceCandidates(input, input.bottomBars);
+  let best: ReturnType<typeof assess> | undefined;
+  let bestArea = Infinity;
+  let bestRows = Infinity;
+  for (const top of tops) {
+    for (const bottom of bottoms) {
+      const area = top.arrangement.areaProvidedMm2 + bottom.arrangement.areaProvidedMm2;
+      if (area > bestArea) break;
+      const rows = top.rows.length + bottom.rows.length;
+      if (area === bestArea && rows >= bestRows) continue;
+      const trial = assess(top, bottom);
+      const betterFailure = !best?.passes && (trial.layout && !best?.layout ||
+        Boolean(trial.layout) === Boolean(best?.layout) && trial.utilization < (best?.utilization ?? Infinity));
+      if (trial.passes || betterFailure) {
+        best = trial;
+        if (trial.passes) {
+          bestArea = area;
+          bestRows = rows;
+        }
+      }
+    }
+  }
+  return best ?? assess(tops[0], bottoms[0]);
+}
+
 interface ColumnSectionInputs {
   readonly widthPerpMm: number;
   readonly depthBendingMm: number;
@@ -425,6 +692,7 @@ interface ColumnSectionInputs {
   readonly barDiaMm: number;
   readonly tieDiaMm?: number;
   readonly transposeSquareLayout?: boolean;
+  readonly projectedBars?: readonly { readonly depthMm: number; readonly areaMm2: number }[];
 }
 
 function prepareColumnCapacity(params: ColumnSectionInputs) {
@@ -432,37 +700,17 @@ function prepareColumnCapacity(params: ColumnSectionInputs) {
   const depth = params.depthBendingMm;
   const fck = CONCRETE_FCK_MPA[params.concreteGrade];
   const fy = STEEL_FY_MPA[params.steelGrade];
-  const areaBar = barAreaMm2(params.barDiaMm);
-  const ast = params.totalBarCount * areaBar;
+  const actualBars = params.projectedBars ?? buildColumnPerimeterBarCoordinates({
+    widthMm: b, depthMm: depth, clearCoverMm: params.clearCoverMm, tieDiaMm: params.tieDiaMm ?? 8,
+    barDiaMm: params.barDiaMm, totalBarCount: params.totalBarCount,
+  }).bars.map(bar => ({depthMm: params.transposeSquareLayout ? bar.xMm : bar.yMm, areaMm2: bar.areaMm2}));
+  const ast = actualBars.reduce((total, bar) => total + bar.areaMm2, 0);
   const ac = b * depth - ast;
   const puzKn = (0.45 * fck * ac + 0.75 * fy * ast) / 1000;
   const ptMinTensionKn = -0.87 * fy * ast / 1000;
   const puMaxDesignKn = (0.447 * fck * ac + hysdSteelDesignStressMPa(0.002, fy) * ast) / 1000;
-  const cover = params.clearCoverMm + (params.tieDiaMm ?? 8) + params.barDiaMm / 2;
-  // Use one symmetric perimeter arrangement for both axes. Orient the spacing
-  // by the section dimensions so exchanging width and depth projects the same bars.
-  const innerB = Math.max(0, b - 2 * cover);
-  const innerD = Math.max(0, depth - 2 * cover);
-  const extraPairs = Math.max(0, Math.floor((params.totalBarCount - 4) / 2));
-  let acrossDepth = 0;
-  let smallestPitch = Infinity;
-  for (let n = 0; n <= extraPairs; n++) {
-    const pitch = Math.max(innerB / (extraPairs - n + 1), innerD / (n + 1));
-    if (pitch < smallestPitch || (pitch === smallestPitch && (depth > b || params.transposeSquareLayout))) {
-      smallestPitch = pitch;
-      acrossDepth = n;
-    }
-  }
-  const acrossWidth = extraPairs - acrossDepth;
-  const faceBars = acrossWidth + 2;
-  const layers = [
-    { x: cover, area: (faceBars + (params.totalBarCount % 2) / 2) * areaBar },
-    { x: depth - cover, area: (faceBars + (params.totalBarCount % 2) / 2) * areaBar },
-    ...Array.from({ length: acrossDepth }, (_, i) => ({
-      x: cover + (i + 1) * innerD / (acrossDepth + 1),
-      area: 2 * areaBar,
-    })),
-  ];
+  const layers = new Map<number, number>();
+  for (const bar of actualBars) layers.set(bar.depthMm, (layers.get(bar.depthMm) ?? 0) + bar.areaMm2);
 
   const at = (t: number) => {
     if (t === 0) return { puKn: ptMinTensionKn, muKnM: 0 };
@@ -484,11 +732,11 @@ function prepareColumnCapacity(params: ColumnSectionInputs) {
       force += df;
       moment += df * (depth / 2 - x);
     }
-    for (const layer of layers) {
-      const eps = epsTop - slope * layer.x;
-      const df = (hysdSteelDesignStressMPa(eps, fy) - concreteDesignStressMPa(eps, fck)) * layer.area;
+    for (const [barDepthMm, areaMm2] of layers) {
+      const eps = epsTop - slope * barDepthMm;
+      const df = (hysdSteelDesignStressMPa(eps, fy) - concreteDesignStressMPa(eps, fck)) * areaMm2;
       force += df;
-      moment += df * (depth / 2 - layer.x);
+      moment += df * (depth / 2 - barDepthMm);
     }
     return { puKn: force / 1000, muKnM: Math.max(0, moment / 1e6) };
   };
@@ -522,7 +770,7 @@ export function evaluateColumnUniaxialMomentCapacity(params: ColumnSectionInputs
 }
 
 export function runFrameRccDesign(
-  system: SynthesizedStructuralSystem,
+  system: Pick<SynthesizedStructuralSystem, 'nodes' | 'elements' | 'memberMetadata'>,
   inputs: ReviewedStructuralInputs,
   solveEnvelope: AnalyticalSolveEnvelope,
   rebarOverrides?: Readonly<Record<string, RebarOverrideSpec>>,
@@ -556,6 +804,7 @@ export function runFrameRccDesign(
           activeUls,
           activeSls,
           rebarOverrides?.[meta.elementId],
+          inputs.maximumAggregateSizeMm,
         ),
       );
     } else if (meta.category === 'COLUMN') {
@@ -565,6 +814,7 @@ export function runFrameRccDesign(
           inputs.ductileDetailingIS13920,
           activeUls,
           rebarOverrides?.[meta.elementId],
+          inputs.maximumAggregateSizeMm,
         ),
       );
     }
@@ -584,7 +834,7 @@ export function runFrameRccDesign(
 
   const colGroupIds = new Map<string, string>();
   const columns = rawColumns.map((col) => {
-    const sig = `${col.floorId}|${col.widthMm}x${col.depthMm}|${col.concreteGrade}|${col.longitudinalBars.label}|${col.lateralTies.label}`;
+    const sig = `${col.floorId}|${col.widthMm}x${col.depthMm}|${col.concreteGrade}|${col.longitudinalBars.label}|${col.barLayout?.intermediateBarsPerDepthFace}|${col.lateralTies.label}`;
     let grp = colGroupIds.get(sig);
     if (!grp) {
       grp = `C-G${colGroupIds.size + 1}`;
@@ -646,12 +896,13 @@ export function runCompleteRccDesign(
 }
 
 function designSinglePhysicalBeam(
-  system: SynthesizedStructuralSystem,
+  system: Pick<SynthesizedStructuralSystem, 'nodes' | 'elements'>,
   meta: MemberDesignMetadata,
   ductileIS13920: boolean,
   ulsCombos: readonly [string, AnalyticalSolveEnvelope['combinationResults'][string]][],
   slsCombos: readonly [string, AnalyticalSolveEnvelope['combinationResults'][string]][],
   rebarOverride?: RebarOverrideSpec,
+  maxAggregateSizeMm?: number,
 ): BeamRccDesignResult {
   const clearCoverMm = meta.category === 'PLINTH_BEAM' ? 35 : 25;
   const childIndices =
@@ -675,6 +926,9 @@ function designSinglePhysicalBeam(
   let govStationPhysM = 0;
   let maxHoggingMu = 0;
   let maxSaggingMu = 0;
+  let governingHoggingStation: BeamMomentLocation | undefined;
+  let governingSaggingStation: BeamMomentLocation | undefined;
+  let missingForceStations = ulsCombos.length === 0;
   let maxShearVu = 0;
   let maxTorsionTu = 0;
   let maxCombinedDemandScore = -1;
@@ -684,11 +938,21 @@ function designSinglePhysicalBeam(
     for (let k = 0; k < childIndices.length; k++) {
       const cIdx = childIndices[k]!;
       const mf = res.memberForces[cIdx];
-      if (!mf) continue;
+      if (!mf || mf.stations.length === 0) {
+        missingForceStations = true;
+        const element = system.elements[cIdx]!;
+        runningPhysDistM += elementLengthAndLambda(system.nodes[element.startNodeIndex]!.positionM,
+          system.nodes[element.endNodeIndex]!.positionM, element.localAxisAngleDeg ?? 0).lengthM;
+        continue;
+      }
       const hog = mf.extrema.maxPositiveMyKnM;
       const sag = Math.abs(mf.extrema.maxNegativeMyKnM);
       const vu = Math.max(mf.extrema.maxAbsVzKn, mf.extrema.maxAbsVyKn);
       const tu = mf.extrema.maxAbsMxKnM;
+      if (![hog, sag, vu, tu, mf.lengthM].every(Number.isFinite)) {
+        missingForceStations = true;
+        continue;
+      }
       const score = Math.max(hog, sag) + 0.5 * vu + 2 * tu;
       if (score > maxCombinedDemandScore) {
         maxCombinedDemandScore = score;
@@ -704,8 +968,23 @@ function designSinglePhysicalBeam(
         }
         govStationPhysM = runningPhysDistM + peakStX;
       }
-      if (hog > maxHoggingMu) maxHoggingMu = hog;
-      if (sag > maxSaggingMu) maxSaggingMu = sag;
+      for (const station of mf.stations) {
+        const signedMoment = station.momentMyKnM;
+        if (!Number.isFinite(signedMoment) || !Number.isFinite(station.xM)) {
+          missingForceStations = true;
+          continue;
+        }
+        if (signedMoment > maxHoggingMu) {
+          maxHoggingMu = signedMoment;
+          governingHoggingStation = {combinationId: comboId, analyticalElementId: childIds[k]!,
+            stationPhysicalM: runningPhysDistM + station.xM, signedMomentKnM: signedMoment};
+        }
+        if (-signedMoment > maxSaggingMu) {
+          maxSaggingMu = -signedMoment;
+          governingSaggingStation = {combinationId: comboId, analyticalElementId: childIds[k]!,
+            stationPhysicalM: runningPhysDistM + station.xM, signedMomentKnM: signedMoment};
+        }
+      }
       if (vu > maxShearVu) maxShearVu = vu;
       if (tu > maxTorsionTu) maxTorsionTu = tu;
       runningPhysDistM += mf.lengthM;
@@ -787,22 +1066,35 @@ function designSinglePhysicalBeam(
       ? maxShearVu + 1.6 * (maxTorsionTu / (meta.widthMm / 1000))
       : maxShearVu;
 
-  const assumedMainDia = rebarOverride?.barDiaMm ?? 16;
-  const explicitBars = Boolean(rebarOverride?.barDiaMm && rebarOverride?.barCount);
-  const layoutAt = (link:number)=>explicitBars ? rectangularBeamBarLayout(meta.widthMm,meta.depthMm,clearCoverMm,link,assumedMainDia,rebarOverride!.barCount!) : undefined;
-  const initialLayout=layoutAt(8);
-  const initialDepth=initialLayout?.effectiveDepthMm ?? Math.max(80,meta.depthMm-clearCoverMm-8-assumedMainDia/2);
-  const stirrupDia=explicitBars && veKn*1000/(meta.widthMm*initialDepth)>2 ? 10 : 8;
-  const barLayout=stirrupDia===8 ? initialLayout : layoutAt(stirrupDia);
-  const dPrime=barLayout?.centroidMm ?? clearCoverMm+stirrupDia+assumedMainDia/2;
-  const dEff=barLayout?.effectiveDepthMm ?? Math.max(80,meta.depthMm-dPrime);
-  const layoutFits=!explicitBars || Boolean(barLayout);
+  const legacyBars = rebarOverride?.barDiaMm && rebarOverride?.barCount
+    ? {barDiaMm: rebarOverride.barDiaMm, barCount: rebarOverride.barCount}
+    : undefined;
+  const providedLinkDiameter = rebarOverride?.providedLinkDiameterMm;
+  if (providedLinkDiameter !== undefined && ![8, 10, 12].includes(providedLinkDiameter)) {
+    throw new RangeError('Provided beam link diameter must be 8, 10 or 12 mm.');
+  }
+  const designAtLinkDiameter = (stirrupDiaMm: number) => designBeamLongitudinalCage({
+    widthMm: meta.widthMm, depthMm: meta.depthMm, clearCoverMm, stirrupDiaMm, maxAggregateSizeMm,
+    concreteGrade: meta.concreteGrade, steelGrade: meta.steelGrade, ductileDetailing: ductileIS13920,
+    demandHoggingKnM: meHogging, demandSaggingKnM: meSagging,
+    topBars: rebarOverride?.beamTopBars ?? legacyBars,
+    bottomBars: rebarOverride?.beamBottomBars ?? legacyBars,
+  });
+  const initialCage = designAtLinkDiameter(providedLinkDiameter ?? 8);
+  const initialDepth = Math.min(initialCage.hogging.effectiveDepthMm, initialCage.sagging.effectiveDepthMm);
+  const stBarDia = providedLinkDiameter ?? (veKn * 1000 / (meta.widthMm * initialDepth) > 2 ? 10 : 8);
+  const cage = providedLinkDiameter !== undefined || stBarDia === 8 ? initialCage : designAtLinkDiameter(stBarDia);
+  const {layout: barLayout, top: topBars, bottom: bottomBars, hogging, sagging, utilization: utilFlexure} = cage;
+  const dEff = Math.min(hogging.effectiveDepthMm, sagging.effectiveDepthMm);
+  const governingDeflectionFace = meta.category === 'CANTILEVER_BEAM' ? topBars : bottomBars;
+  const deflectionDepthMm = meta.category === 'CANTILEVER_BEAM' ? hogging.effectiveDepthMm : sagging.effectiveDepthMm;
+  const defaultCompressionDepth = clearCoverMm + stBarDia + 8;
   const hogFlex = computeBeamFlexuralSteelMm2({
     meKnM: meHogging,
     widthMm: meta.widthMm,
     depthMm: meta.depthMm,
-    effectiveDepthMm: dEff,
-    dPrimeMm: dPrime,
+    effectiveDepthMm: hogging.effectiveDepthMm,
+    dPrimeMm: hogging.compressionCentroidDepthMm ?? defaultCompressionDepth,
     concreteGrade: meta.concreteGrade,
     steelGrade: meta.steelGrade,
   });
@@ -811,58 +1103,38 @@ function designSinglePhysicalBeam(
     meKnM: meSagging,
     widthMm: meta.widthMm,
     depthMm: meta.depthMm,
-    effectiveDepthMm: dEff,
-    dPrimeMm: dPrime,
+    effectiveDepthMm: sagging.effectiveDepthMm,
+    dPrimeMm: sagging.compressionCentroidDepthMm ?? defaultCompressionDepth,
     concreteGrade: meta.concreteGrade,
     steelGrade: meta.steelGrade,
   });
 
-  const fck = CONCRETE_FCK_MPA[meta.concreteGrade];
   const fy = STEEL_FY_MPA[meta.steelGrade];
-  const is13920MinAst = ductileIS13920
-    ? ((0.24 * Math.sqrt(fck)) / fy) * meta.widthMm * dEff
-    : 0;
-
-  const astTopReq = Math.max(hogFlex.astTensionReqMm2, sagFlex.ascCompressionReqMm2, is13920MinAst);
+  const ductileMinFactor = ductileIS13920 ? (0.24 * Math.sqrt(CONCRETE_FCK_MPA[meta.concreteGrade]) / fy) * meta.widthMm : 0;
+  const astTopReq = Math.max(hogFlex.astTensionReqMm2, sagFlex.ascCompressionReqMm2, ductileMinFactor * hogging.effectiveDepthMm);
   const astBotReq = Math.max(
     sagFlex.astTensionReqMm2,
     hogFlex.ascCompressionReqMm2,
-    is13920MinAst,
+    ductileMinFactor * sagging.effectiveDepthMm,
     ductileIS13920 ? 0.5 * astTopReq : 0,
   );
 
-  const topBars = selectBeamBars(astTopReq, meta.widthMm, clearCoverMm, stirrupDia, 2, rebarOverride);
-  const bottomBars = selectBeamBars(astBotReq, meta.widthMm, clearCoverMm, stirrupDia, 2, rebarOverride);
-
-  const astMaxLimit = 0.04 * meta.widthMm * meta.depthMm;
-  const utilTop = Math.max(
-    astTopReq / Math.max(1, topBars.areaProvidedMm2),
-    astTopReq / astMaxLimit,
-    topBars.clearSpacingFeasible ? 0 : 1.08,
-  );
-  const utilBot = Math.max(
-    astBotReq / Math.max(1, bottomBars.areaProvidedMm2),
-    astBotReq / astMaxLimit,
-    bottomBars.clearSpacingFeasible ? 0 : 1.08,
-  );
-  const utilFlexure = Math.max(utilTop, utilBot);
-
-  const ptSupport = (100 * topBars.areaProvidedMm2) / (meta.widthMm * dEff);
+  const ptSupport = Math.min(100 * topBars.areaProvidedMm2 / (meta.widthMm * hogging.effectiveDepthMm),
+    100 * bottomBars.areaProvidedMm2 / (meta.widthMm * sagging.effectiveDepthMm));
   const tauV = (veKn * 1000) / (meta.widthMm * dEff);
   const tauC = is456DesignShearStrengthTauCMPa(meta.concreteGrade, ptSupport);
   const tauCMax = is456MaxShearStressTauCMaxMPa(meta.concreteGrade);
 
   const vusN = Math.max(0, veKn * 1000 - tauC * meta.widthMm * dEff);
   const stirrupLegs = meta.widthMm >= 350 || tauV > 2.2 ? 4 : 2;
-  const stBarDia = tauV > 2.0 ? 10 : 8;
   const asvMm2 = stirrupLegs * barAreaMm2(stBarDia);
   const providedSpacing=rebarOverride?.providedLinkSpacingMm;
   if (providedSpacing !== undefined && (!Number.isFinite(providedSpacing) || providedSpacing <= 0)) {
     throw new RangeError("Provided link spacing must be a finite positive distance in millimetres.");
   }
   const linkFy=Math.min(fy,415);
-  const svMinShear = (asvMm2 * 0.87 * (providedSpacing!==undefined ? linkFy : fy)) / (0.4 * meta.widthMm);
-  const svStrength = vusN > 1 ? (asvMm2 * 0.87 * (providedSpacing!==undefined ? linkFy : fy) * dEff) / vusN : 300;
+  const svMinShear = (asvMm2 * 0.87 * linkFy) / (0.4 * meta.widthMm);
+  const svStrength = vusN > 1 ? (asvMm2 * 0.87 * linkFy * dEff) / vusN : 300;
   const svMidRaw = Math.min(0.75 * dEff, 300, svMinShear, svStrength);
   const spacingMidMm = providedSpacing ?? (rebarOverride?.stirrupSpacingMm
     ? Math.max(65, Math.min(svMidRaw, rebarOverride.stirrupSpacingMm))
@@ -874,20 +1146,22 @@ function designSinglePhysicalBeam(
     : spacingMidMm);
 
   const uniformLimit=Math.min(svMidRaw,ductileIS13920 ? Math.min(dEff/4,8*minMainDia,100) : Infinity);
-  const linksFit=providedSpacing===undefined || (Number.isFinite(providedSpacing) && providedSpacing>stBarDia && providedSpacing<=uniformLimit);
-  const vCapProvidedN = tauC * meta.widthMm * dEff + (asvMm2 * 0.87 * (providedSpacing!==undefined ? linkFy : fy) * dEff) / spacingHingeMm;
-  const utilShear = Math.max(tauV / tauCMax, (veKn * 1000) / Math.max(1, vCapProvidedN));
+  const linksFit = spacingMidMm > stBarDia && spacingHingeMm > stBarDia &&
+    spacingMidMm <= svMidRaw && spacingHingeMm <= uniformLimit;
+  const vCapProvidedN = tauC * meta.widthMm * dEff + (asvMm2 * 0.87 * linkFy * dEff) / spacingHingeMm;
+  const utilShear = Math.max(tauV / tauCMax, (veKn * 1000) / Math.max(1, vCapProvidedN),
+    !linksFit ? Math.max(spacingMidMm / Math.max(1, svMidRaw), spacingHingeMm / Math.max(1, uniformLimit), 1.001) : 0);
 
   const allowDeflMm =
     meta.category === 'CANTILEVER_BEAM' ? meta.clearSpanOrHeightMm / 180 : meta.clearSpanOrHeightMm / 250;
   const basicLOverD = meta.category === 'CANTILEVER_BEAM' ? 7 : 26;
   const kt = is456TensionModificationFactorKt({
     steelGrade: meta.steelGrade,
-    ptProvidedPercent: (100 * bottomBars.areaProvidedMm2) / (meta.widthMm * dEff),
-    astRequiredMm2: astBotReq,
-    astProvidedMm2: bottomBars.areaProvidedMm2,
+    ptProvidedPercent: (100 * governingDeflectionFace.areaProvidedMm2) / (meta.widthMm * deflectionDepthMm),
+    astRequiredMm2: meta.category === 'CANTILEVER_BEAM' ? astTopReq : astBotReq,
+    astProvidedMm2: governingDeflectionFace.areaProvidedMm2,
   });
-  const actualLOverD = meta.clearSpanOrHeightMm / dEff;
+  const actualLOverD = meta.clearSpanOrHeightMm / deflectionDepthMm;
   const allowLOverD = basicLOverD * kt;
   const utilDeflection = Math.max(
     maxSlsDeflMm / Math.max(1, allowDeflMm),
@@ -917,19 +1191,14 @@ function designSinglePhysicalBeam(
   );
 
   const passed =
-    linksFit && layoutFits && !isDeepBeamUnsupported &&
-    utilFlexure <= 1.0 &&
+    linksFit && cage.passes &&
     tauV <= tauCMax &&
     utilShear <= 1.0 &&
     utilDeflection <= 1.0 &&
     maxSlsDeflMm <= allowDeflMm &&
-    topBars.clearSpacingFeasible &&
-    bottomBars.clearSpacingFeasible &&
-    !ductileBeamWidthViolation &&
-    !hogFlex.sectionCapacityExceeded &&
-    !sagFlex.sectionCapacityExceeded;
+    !ductileBeamWidthViolation;
 
-  const status: MemberDesignStatus = isDeepBeamUnsupported
+  const status: MemberDesignStatus = isDeepBeamUnsupported || missingForceStations
     ? 'UNSUPPORTED'
     : passed
       ? 'PASSED'
@@ -955,6 +1224,10 @@ function designSinglePhysicalBeam(
     );
   }
 
+  const flexureHogging: BeamSignedFlexureCheck = {...hogging, demandKnM: meHogging, governingStation: governingHoggingStation};
+  const flexureSagging: BeamSignedFlexureCheck = {...sagging, demandKnM: meSagging, governingStation: governingSaggingStation};
+  const displayResistance = (check: BeamSignedFlexureCheck) => check.momentResistanceKnM?.toFixed(2) ?? 'outside verified section scope';
+
   ruleChecks.push(
     createRuleEvaluation({
       ruleId: 'IS456-BEAM-FLEXURE',
@@ -963,26 +1236,20 @@ function designSinglePhysicalBeam(
       title: 'Beam Limit-State Flexural Capacity & Bar Spacing Feasibility',
       applicability: `${meta.category} (${meta.widthMm}x${meta.depthMm} mm)`,
       inputs: {
-        compressionBarDepthMm:dPrime,effectiveDepthMm:dEff,
-        compressionDepthRatio:dPrime/dEff,hoggingSectionLimitExceeded: Number(hogFlex.sectionCapacityExceeded),
-        Me_hog_kNm: Number(meHogging.toFixed(2)),
-        Me_sag_kNm: Number(meSagging.toFixed(2)),
-        Mu_lim_kNm: Number(hogFlex.muLimKnM.toFixed(2)),
+        d_hog_mm: hogging.effectiveDepthMm, d_sag_mm: sagging.effectiveDepthMm,
+        Me_hog_kNm: meHogging, Me_sag_kNm: meSagging,
+        Mu_lim_hog_kNm: hogging.singlyReinforcedLimitKnM, Mu_lim_sag_kNm: sagging.singlyReinforcedLimitKnM,
+        torsionEnvelopeAdditionKnM: mtKnM,
+        ...(maxAggregateSizeMm !== undefined ? {maxAggregateSizeMm} : {}),
       },
-      calculation: `Ast_top=${Math.round(astTopReq)}mm² vs prov ${Math.round(topBars.areaProvidedMm2)}mm²; Ast_bot=${Math.round(astBotReq)}mm² vs prov ${Math.round(bottomBars.areaProvidedMm2)}mm²`,
-      units: 'mm²',
-      limit: `<= ${Math.round(astMaxLimit)} mm² (4% bD) & Demand <= Provided`,
-      actual: `Top ${topBars.label}, Bot ${bottomBars.label}`,
+      calculation: `Hogging ${meHogging.toFixed(2)} / ${displayResistance(flexureHogging)}; sagging ${meSagging.toFixed(2)} / ${displayResistance(flexureSagging)}`,
+      units: 'kN·m',
+      limit: 'Demand ≤ strain-compatible resistance in both directions, with admissible cage geometry and steel limits',
+      actual: `Top ${topBars.label}, bottom ${bottomBars.label}`,
       utilizationRatio: Number(utilFlexure.toFixed(3)),
-      status:
-        layoutFits && utilFlexure <= 1.0 &&
-        topBars.clearSpacingFeasible &&
-        bottomBars.clearSpacingFeasible &&
-        !hogFlex.sectionCapacityExceeded &&
-        !sagFlex.sectionCapacityExceeded
-          ? 'PASSED'
-          : 'FAILED',
-      evidence: `Governing combination: ${govComboId} at x=${govStationPhysM.toFixed(2)}m (${govElemId})`,
+      status: missingForceStations ? 'UNSUPPORTED' : cage.passes ? 'PASSED' : 'FAILED',
+      evidence: missingForceStations ? 'Signed physical stations are missing from at least one required beam action record.'
+        : 'Continuous rectangular cage with physical bar coordinates, zero-axial-force section equilibrium and a conservative torsion addition.',
     }),
     createRuleEvaluation({
       ruleId: 'IS456-BEAM-SHEAR-TORSION',
@@ -994,6 +1261,8 @@ function designSinglePhysicalBeam(
         Ve_kN: Number(veKn.toFixed(2)),
         tau_v_MPa: Number(tauV.toFixed(3)),
         tau_c_MPa: Number(tauC.toFixed(3)),
+        max_mid_spacing_mm: svMidRaw,
+        max_hinge_spacing_mm: uniformLimit,
       },
       calculation: `tau_v = Ve / (b*d) = ${tauV.toFixed(2)} MPa <= tau_c,max (${tauCMax} MPa)`,
       units: 'MPa',
@@ -1001,7 +1270,7 @@ function designSinglePhysicalBeam(
       actual: Number(tauV.toFixed(3)),
       utilizationRatio: Number(utilShear.toFixed(3)),
       status: linksFit && tauV <= tauCMax && utilShear <= 1.0 ? 'PASSED' : 'FAILED',
-      evidence: `${stirrupLegs}L-T${stBarDia}@${spacingHingeMm}/${spacingMidMm} mm c/c`,
+      evidence: `${stirrupLegs}L-T${stBarDia}@${spacingHingeMm}/${spacingMidMm} mm c/c, limits ${uniformLimit.toFixed(2)}/${svMidRaw.toFixed(2)} mm`,
     }),
     createRuleEvaluation({
       ruleId: 'IS456-BEAM-DEFLECTION',
@@ -1035,6 +1304,8 @@ function designSinglePhysicalBeam(
     widthMm: meta.widthMm,
     depthMm: meta.depthMm,
     barLayout,
+    flexureHogging,
+    flexureSagging,
     effectiveDepthMm: dEff,
     clearCoverMm,
     clearSpanMm: meta.clearSpanOrHeightMm,
@@ -1086,6 +1357,7 @@ function designSinglePhysicalColumn(
   ductileIS13920: boolean,
   ulsCombos: readonly [string, AnalyticalSolveEnvelope['combinationResults'][string]][],
   rebarOverride?: RebarOverrideSpec,
+  maximumAggregateSizeMm?: number,
 ): ColumnRccDesignResult {
   const b = meta.widthMm;
   const D = meta.depthMm;
@@ -1111,44 +1383,70 @@ function designSinglePhysicalColumn(
       : [meta.elementId];
 
   const ag = b * D;
-  const candidates: { barCount: number; dia: number; area: number; spacingFeasible: boolean }[] = [];
-
-  const checkColumnBarFeasibility = (count: number, dia: number): boolean => {
-    return buildColumnPerimeterBarCoordinates({
-      widthMm: b, depthMm: D, clearCoverMm, barDiaMm: dia, totalBarCount: count,
-    }).spacingCompliantIS456;
+  const makeCandidate = (barCount: number, dia: number, intermediateBarsPerDepthFace?: number) => {
+    const layout = buildColumnPerimeterBarCoordinates({
+      widthMm: b, depthMm: D, clearCoverMm, barDiaMm: dia, totalBarCount: barCount,
+      intermediateBarsPerDepthFace, maximumAggregateSizeMm,
+    });
+    return {barCount, dia, layout, area: barCount * barAreaMm2(dia), spacingFeasible: layout.spacingCompliantIS456};
   };
+  const candidates: ReturnType<typeof makeCandidate>[] = [];
 
   if (rebarOverride?.barDiaMm && rebarOverride?.barCount) {
-    const area = rebarOverride.barCount * barAreaMm2(rebarOverride.barDiaMm);
-    candidates.push({
-      barCount: rebarOverride.barCount,
-      dia: rebarOverride.barDiaMm,
-      area,
-      spacingFeasible: checkColumnBarFeasibility(rebarOverride.barCount, rebarOverride.barDiaMm),
-    });
+    candidates.push(makeCandidate(rebarOverride.barCount, rebarOverride.barDiaMm, rebarOverride.columnIntermediateBarsPerDepthFace));
   } else {
     for (const dia of STANDARD_COL_DIAS) {
       for (const count of [4, 6, 8, 10, 12, 16, 20]) {
-        if (!checkColumnBarFeasibility(count, dia)) continue;
-        const area = count * barAreaMm2(dia);
-        const pt = (100 * area) / ag;
-        if (pt >= 0.8 && pt <= 4.0) {
-          candidates.push({ barCount: count, dia, area, spacingFeasible: true });
+        const pt = (100 * count * barAreaMm2(dia)) / ag;
+        if (pt < 0.8 || pt > 4.0) continue;
+        const defaultCandidate = makeCandidate(count, dia);
+        if (defaultCandidate.spacingFeasible) candidates.push(defaultCandidate);
+        for (let depthBars = 0; depthBars <= (count - 4) / 2; depthBars++) {
+          if (depthBars === defaultCandidate.layout.intermediateBarsPerDepthFace) continue;
+          const alternative = makeCandidate(count, dia, depthBars);
+          if (alternative.spacingFeasible) candidates.push(alternative);
         }
       }
     }
-    candidates.sort((x, y) => x.area - y.area);
-    if (candidates.length === 0) {
-      candidates.push({ barCount: 4, dia: 16, area: 4 * barAreaMm2(16), spacingFeasible: checkColumnBarFeasibility(4, 16) });
-    }
+    candidates.sort((x, y) => x.area - y.area || x.layout.maxCenterPitchMm - y.layout.maxCenterPitchMm);
+    if (candidates.length === 0) candidates.push(makeCandidate(4, 16));
   }
 
+  const actions = ulsCombos.flatMap(([comboId, result]) => {
+    let offsetM = 0;
+    return childIndices.flatMap((index, position) => {
+      const record = result.memberForces[index];
+      if (!record || !record.stations.length || !Number.isFinite(record.lengthM)) return [null];
+      const segmentStartM = offsetM;
+      offsetM += record.lengthM;
+      return record.stations.map(station => {
+        const pu = -station.axialTensionPositiveKn;
+        const mux = station.momentMyKnM;
+        const muy = station.momentMzKnM;
+        const vu = Math.max(Math.abs(station.shearVyKn), Math.abs(station.shearVzKn));
+        if (![pu, mux, muy, vu, station.xM].every(Number.isFinite)) return null;
+        const muxRaw = Math.abs(mux), muyRaw = Math.abs(muy);
+        const muxMin = Math.max(0, pu) * eminXMm / 1000;
+        const muyMin = Math.max(0, pu) * eminYMm / 1000;
+        const maX = slendX > 12 && pu > 0 ? (pu * (D / 1000) * slendX * slendX) / 2000 : 0;
+        const maY = slendY > 12 && pu > 0 ? (pu * (b / 1000) * slendY * slendY) / 2000 : 0;
+        // Apply eccentricity on each eligible axis independently when both raw magnitudes are below their floors.
+        const momentPairs: [number, number][] = muxRaw < muxMin && muyRaw < muyMin
+          ? [[muxMin + maX, muyRaw + maY], [muxRaw + maX, muyMin + maY]]
+          : [[muxRaw + maX, muyRaw + maY]];
+        return {comboId, elementId: childIds[position]!, stationM: station.xM, stationPhysicalM: segmentStartM + station.xM,
+          pu, mux, muy, vu, momentPairs};
+      });
+    });
+  });
+  const missingForceStations = !actions.length || actions.some(action => action === null);
+
   let selectedEval: {
-    cand: { barCount: number; dia: number; area: number; spacingFeasible: boolean };
+    cand: ReturnType<typeof makeCandidate>;
     govComboId: string;
     govElemId: string;
     govStationM: number;
+    govStationPhysicalM: number;
     govPu: number;
     govMuxRaw: number;
     govMuyRaw: number;
@@ -1170,6 +1468,7 @@ function designSinglePhysicalColumn(
     let worstCombo = ulsCombos[0]?.[0] ?? 'ULS';
     let worstElem = childIds[0]!;
     let worstStationM = 0;
+    let worstStationPhysicalM = 0;
     let wPu = 0, wMuxRaw = 0, wMuyRaw = 0, wVu = 0;
     let wMuxDes = 0, wMuyDes = 0, wPuz = 0, wMux1 = 1, wMuy1 = 1, wAlpha = 1;
 
@@ -1182,81 +1481,68 @@ function designSinglePhysicalColumn(
       totalBarCount: cand.barCount,
       tieDiaMm: cand.dia > 24 ? 10 : 8,
       barDiaMm: cand.dia,
+      projectedBars: cand.layout.bars.map(bar => ({depthMm: bar.yMm, areaMm2: bar.areaMm2})),
     });
 
     const capY = prepareColumnCapacity({
       widthPerpMm: D,
       depthBendingMm: b,
-      transposeSquareLayout: D === b,
       clearCoverMm,
       concreteGrade: meta.concreteGrade,
       steelGrade: meta.steelGrade,
       totalBarCount: cand.barCount,
       tieDiaMm: cand.dia > 24 ? 10 : 8,
       barDiaMm: cand.dia,
+      projectedBars: cand.layout.bars.map(bar => ({depthMm: bar.xMm, areaMm2: bar.areaMm2})),
     });
 
-    for (const [comboId, res] of ulsCombos) {
-      for (let k = 0; k < childIndices.length; k++) {
-        const mf = res.memberForces[childIndices[k]!];
-        if (!mf) continue;
-        for (const station of mf.stations) {
-          const pu = -station.axialTensionPositiveKn;
-          const muxRaw = Math.abs(station.momentMyKnM);
-          const muyRaw = Math.abs(station.momentMzKnM);
-          const vu = Math.max(Math.abs(station.shearVyKn), Math.abs(station.shearVzKn));
-          const muxMin = Math.max(0, pu) * eminXMm / 1000;
-          const muyMin = Math.max(0, pu) * eminYMm / 1000;
-          const maX = slendX > 12 && pu > 0 ? (pu * (D / 1000) * slendX * slendX) / 2000 : 0;
-          const maY = slendY > 12 && pu > 0 ? (pu * (b / 1000) * slendY * slendY) / 2000 : 0;
-          const muCapX = capX.capacityAt(pu);
-          const muCapY = capY.capacityAt(pu);
-
-          const alphaN = pu <= 0
-            ? 1
-            : Math.max(1, Math.min(2, 1 + (pu / capX.puzKn - 0.2) / 0.6));
-          // IS 456:2000 25.4/39.2. If neither calculated eccentricity reaches
-          // its minimum, check two alternatives, applying the floor on one axis at a time.
-          const momentPairs: [number, number][] = muxRaw < muxMin && muyRaw < muyMin
-            ? [[muxMin + maX, muyRaw + maY], [muxRaw + maX, muyMin + maY]]
-            : [[muxRaw + maX, muyRaw + maY]];
-          for (const [muxDes, muyDes] of momentPairs) {
-            const axialLimit = pu < 0 ? -capX.ptMinTensionKn : capX.puMaxDesignKn;
-            const axialRatio = Math.abs(pu) / axialLimit;
-            const outsideDomain = (muxDes > 0 && muCapX === 0) || (muyDes > 0 && muCapY === 0);
-            outsideCapacityDomain ||= outsideDomain;
-            const momentTermX = muxDes > 0 && muCapX > 0 ? Math.pow(muxDes / muCapX, alphaN) : 0;
-            const momentTermY = muyDes > 0 && muCapY > 0 ? Math.pow(muyDes / muCapY, alphaN) : 0;
-            const ratio = outsideDomain ? axialRatio : Math.max(momentTermX + momentTermY, axialRatio);
-
-            if ((outsideDomain && !governingOutsideDomain) ||
-                (outsideDomain === governingOutsideDomain && ratio >= worstRatio)) {
-              governingOutsideDomain = outsideDomain;
-              worstRatio = ratio;
-              worstCombo = comboId;
-              worstElem = childIds[k]!;
-              worstStationM = station.xM;
-              wPu = pu;
-              wMuxRaw = muxRaw;
-              wMuyRaw = muyRaw;
-              wVu = vu;
-              wMuxDes = muxDes;
-              wMuyDes = muyDes;
-              wPuz = capX.puzKn;
-              wMux1 = muCapX;
-              wMuy1 = muCapY;
-              wAlpha = alphaN;
-            }
-          }
+    const exactAxialCapacities = new Map<number, readonly [number, number]>();
+    for (const action of actions) {
+      if (action === null) continue;
+      const {pu, mux, muy, vu, comboId, elementId, stationM, stationPhysicalM, momentPairs} = action;
+      let capacities = exactAxialCapacities.get(pu);
+      if (!capacities) {
+        capacities = [capX.capacityAt(pu), capY.capacityAt(pu)];
+        exactAxialCapacities.set(pu, capacities);
+      }
+      const [muCapX, muCapY] = capacities;
+      const alphaN = pu <= 0 ? 1 : Math.max(1, Math.min(2, 1 + (pu / capX.puzKn - 0.2) / 0.6));
+      const axialLimit = pu < 0 ? -capX.ptMinTensionKn : capX.puMaxDesignKn;
+      const axialRatio = Math.abs(pu) / axialLimit;
+      for (const [muxDes, muyDes] of momentPairs) {
+        const outsideDomain = (muxDes > 0 && muCapX === 0) || (muyDes > 0 && muCapY === 0);
+        outsideCapacityDomain ||= outsideDomain;
+        // Capacity is symmetric under either sign reversal for this mirrored perimeter cage.
+        const momentTermX = muxDes > 0 && muCapX > 0 ? (muxDes / muCapX) ** alphaN : 0;
+        const momentTermY = muyDes > 0 && muCapY > 0 ? (muyDes / muCapY) ** alphaN : 0;
+        const ratio = outsideDomain ? axialRatio : Math.max(momentTermX + momentTermY, axialRatio);
+        if ((outsideDomain && !governingOutsideDomain) || (outsideDomain === governingOutsideDomain && ratio >= worstRatio)) {
+          governingOutsideDomain = outsideDomain;
+          worstRatio = ratio;
+          worstCombo = comboId;
+          worstElem = elementId;
+          worstStationM = stationM;
+          worstStationPhysicalM = stationPhysicalM;
+          wPu = pu;
+          wMuxRaw = mux;
+          wMuyRaw = muy;
+          wVu = vu;
+          wMuxDes = mux < 0 ? -muxDes : muxDes;
+          wMuyDes = muy < 0 ? -muyDes : muyDes;
+          wPuz = capX.puzKn;
+          wMux1 = muCapX;
+          wMuy1 = muCapY;
+          wAlpha = alphaN;
         }
       }
     }
 
-    selectedEval = {
+    const evaluated = {
       cand,
       govComboId: worstCombo,
       govElemId: worstElem,
       govStationM: worstStationM,
+      govStationPhysicalM: worstStationPhysicalM,
       govPu: wPu,
       govMuxRaw: wMuxRaw,
       govMuyRaw: wMuyRaw,
@@ -1270,8 +1556,13 @@ function designSinglePhysicalColumn(
       maxBiaxialRatio: worstRatio,
       outsideCapacityDomain,
     };
-
+    if (!selectedEval ||
+        (selectedEval.outsideCapacityDomain && !outsideCapacityDomain) ||
+        (selectedEval.outsideCapacityDomain === outsideCapacityDomain && worstRatio < selectedEval.maxBiaxialRatio)) {
+      selectedEval = evaluated;
+    }
     if (worstRatio <= 0.96 && !outsideCapacityDomain && cand.spacingFeasible) {
+      selectedEval = evaluated;
       break;
     }
   }
@@ -1282,9 +1573,8 @@ function designSinglePhysicalColumn(
   const pt = (100 * ev.cand.area) / ag;
   const ptExceeded = pt > 4.0 || pt < 0.8;
 
-  const tieDia = ev.cand.dia > 24 ? 10 : 8;
-  const tieLayout=buildColumnPerimeterBarCoordinates({widthMm:b,depthMm:D,clearCoverMm,tieDiaMm:tieDia,
-    barDiaMm:ev.cand.dia,totalBarCount:ev.cand.barCount});
+  const tieLayout = ev.cand.layout;
+  const tieDia = tieLayout.tieDiaMm;
   const pitchNormal = Math.min(Math.min(b, D), 16 * ev.cand.dia, 300);
   const spacingMidMm = Math.max(100, Math.floor(pitchNormal / 10) * 10);
   const loLengthMm = Math.max(D, b, Math.ceil(L / 6), 450);
@@ -1309,21 +1599,22 @@ function designSinglePhysicalColumn(
       title: 'Column Strain-Compatibility Biaxial P-Mx-My Interaction Check',
       applicability: `Column ${meta.elementId} (${b}x${D} mm)`,
       inputs: {
-        Pu_kN: Number(ev.govPu.toFixed(1)),
-        Mux_des_kNm: Number(ev.govMuxDesign.toFixed(2)),
-        Muy_des_kNm: Number(ev.govMuyDesign.toFixed(2)),
+        Pu_kN: ev.govPu,
+        Mux_des_kNm: ev.govMuxDesign,
+        Muy_des_kNm: ev.govMuyDesign,
         Mux1_cap_kNm: Number(ev.govMux1.toFixed(2)),
         Muy1_cap_kNm: Number(ev.govMuy1.toFixed(2)),
         alpha_n: Number(ev.govAlphaN.toFixed(2)),
       },
-      calculation: ev.outsideCapacityDomain
+      calculation: missingForceStations ? 'Signed force stations are missing from at least one required column action record.' : ev.outsideCapacityDomain
         ? 'Demand with bending falls outside the section moment-capacity domain. The reported ratio is the axial utilization.'
         : `(Mux/Mux1)^${ev.govAlphaN.toFixed(2)} + (Muy/Muy1)^${ev.govAlphaN.toFixed(2)} = ${ev.maxBiaxialRatio.toFixed(3)} <= 1.0`,
       units: 'ratio',
       limit: 1.0,
       actual: Number(ev.maxBiaxialRatio.toFixed(3)),
       utilizationRatio: Number(ev.maxBiaxialRatio.toFixed(3)),
-      status: ev.maxBiaxialRatio <= 1.0 && !ev.outsideCapacityDomain && ev.cand.spacingFeasible && !ptExceeded ? 'PASSED' : 'FAILED',
+      status: missingForceStations ? 'UNSUPPORTED'
+        : ev.maxBiaxialRatio <= 1.0 && !ev.outsideCapacityDomain && ev.cand.spacingFeasible && !ptExceeded ? 'PASSED' : 'FAILED',
       evidence: `${ev.cand.barCount}-T${ev.cand.dia} (${pt.toFixed(2)}%), governing ${ev.govComboId} (${ev.govElemId})`,
     }),
     createRuleEvaluation({
@@ -1383,15 +1674,25 @@ function designSinglePhysicalColumn(
     governingComboId: ev.govComboId,
     governingAnalyticalElementId: ev.govElemId,
     governingStationM: ev.govStationM,
+    signedConcurrentDemand: missingForceStations ? undefined : {
+      combinationId: ev.govComboId,
+      analyticalElementId: ev.govElemId,
+      stationPhysicalM: ev.govStationPhysicalM,
+      puKn: ev.govPu,
+      muxKnM: ev.govMuxRaw,
+      muyKnM: ev.govMuyRaw,
+      muxDesignKnM: ev.govMuxDesign,
+      muyDesignKnM: ev.govMuyDesign,
+    },
     demandPuKn: Number(ev.govPu.toFixed(2)),
-    demandMuxKnM: Number(ev.govMuxRaw.toFixed(2)),
-    demandMuyKnM: Number(ev.govMuyRaw.toFixed(2)),
+    demandMuxKnM: Number(Math.abs(ev.govMuxRaw).toFixed(2)),
+    demandMuyKnM: Number(Math.abs(ev.govMuyRaw).toFixed(2)),
     demandVuKn: Number(ev.govVu.toFixed(2)),
     slendernessRatioX: Number(slendX.toFixed(2)),
     slendernessRatioY: Number(slendY.toFixed(2)),
     isSlender,
-    designMuxWithEccentricityAndSlendernessKnM: Number(ev.govMuxDesign.toFixed(2)),
-    designMuyWithEccentricityAndSlendernessKnM: Number(ev.govMuyDesign.toFixed(2)),
+    designMuxWithEccentricityAndSlendernessKnM: Number(Math.abs(ev.govMuxDesign).toFixed(2)),
+    designMuyWithEccentricityAndSlendernessKnM: Number(Math.abs(ev.govMuyDesign).toFixed(2)),
     capacityPuzKn: Number(ev.govPuz.toFixed(1)),
     capacityMux1AtPuKnM: Number(ev.govMux1.toFixed(2)),
     capacityMuy1AtPuKnM: Number(ev.govMuy1.toFixed(2)),
@@ -1406,6 +1707,7 @@ function designSinglePhysicalColumn(
       clearSpacingFeasible: ev.cand.spacingFeasible,
       label: `${ev.cand.barCount}-T${ev.cand.dia} (${Math.round(ev.cand.area)} mm²)`,
     },
+    barLayout: ev.cand.spacingFeasible ? tieLayout : undefined,
     steelPercentagePt: Number(pt.toFixed(2)),
     lateralTies: {
       legs: 2 + Math.min(tieLayout.intermediateBarsPerDepthFace,tieLayout.intermediateBarsPerWidthFace),
@@ -1424,7 +1726,7 @@ function designSinglePhysicalColumn(
         !ev.cand.spacingFeasible || ptExceeded ? 1.08 : 0,
       ).toFixed(3),
     ),
-    status: passed ? 'PASSED' : 'FAILED',
+    status: missingForceStations ? 'UNSUPPORTED' : passed ? 'PASSED' : 'FAILED',
     ruleChecks,
   };
 }

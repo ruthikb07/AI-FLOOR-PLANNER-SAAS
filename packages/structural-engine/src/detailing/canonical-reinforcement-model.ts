@@ -1,3 +1,4 @@
+import { checkColumnGravityRestraint, type ColumnGravityRestraintResult } from './column-gravity-restraint.js';
 /**
  * @ai-floor-planner/structural-engine — Canonical Physical Reinforcement Model & Mass Reconciliation (Carbon 4 Section 06)
  *
@@ -60,6 +61,9 @@ export interface ColumnPhysicalReinforcementRecord {
     readonly topZoneTieCount: number;
     /** Exact sum `bottomZoneTieCount + midZoneTieCount + topZoneTieCount` with zero boundary duplication. */
     readonly totalTieSets: number;
+    /** Preliminary centreline positions from the column base, in millimetres. */
+    readonly stationsMm:readonly number[];
+    readonly gravityRestraint:ColumnGravityRestraintResult;
     readonly cutLengthPerSetMm: number;
     readonly legsAlongWidth:number;
     readonly legsAlongDepth:number;
@@ -177,7 +181,7 @@ export function buildCanonicalPhysicalReinforcementRecords(
   const columns: ColumnPhysicalReinforcementRecord[] = rcc.columns.map((col) => {
     const pc = physColById.get(col.physicalMemberId);
     const tieDia = col.lateralTies.barDiaMm;
-    const layout = buildColumnPerimeterBarCoordinates({
+    const layout = col.barLayout ?? buildColumnPerimeterBarCoordinates({
       widthMm: col.widthMm,
       depthMm: col.depthMm,
       clearCoverMm: 40,
@@ -221,6 +225,23 @@ export function buildCanonicalPhysicalReinforcementRecords(
       spacingMidMm: col.lateralTies.spacingMidZoneMm,
     });
 
+    const tieSpanMm=col.clearHeightMm-100;
+    const spacingMm=col.lateralTies.spacingHingeZoneMm;
+    const hingeMm=col.lateralTies.hingeZoneLengthMm;
+    // Realize the existing scheduled counts as non-duplicated stations.
+    const stationsMm:number[]=[];
+    if(tieSpanMm>=100 && Number.isFinite(zones.totalCount) && zones.totalCount<=10_000){
+      if(2*hingeMm>=tieSpanMm-1e-3){
+        for(let i=0;i<zones.totalCount;i++) stationsMm.push(50+i*spacingMm);
+      } else {
+        const leftLast=(zones.leftEndCount-1)*spacingMm;
+        const rightFirst=tieSpanMm-(zones.rightEndCount-1)*spacingMm;
+        for(let i=0;i<zones.leftEndCount;i++) stationsMm.push(50+i*spacingMm);
+        for(let i=1;i<=zones.midCount;i++) stationsMm.push(50+leftLast+i*(rightFirst-leftLast)/(zones.midCount+1));
+        for(let i=0;i<zones.rightEndCount;i++) stationsMm.push(50+rightFirst+i*spacingMm);
+      }
+    }
+
     return {
       physicalMemberId: col.physicalMemberId,
       scheduleGroupMark: col.scheduleGroupMark,
@@ -252,6 +273,15 @@ export function buildCanonicalPhysicalReinforcementRecords(
         midZoneTieCount: zones.midCount,
         topZoneTieCount: zones.rightEndCount,
         totalTieSets: zones.totalCount,
+        stationsMm,
+        gravityRestraint:checkColumnGravityRestraint({
+          layout,clearHeightMm:col.clearHeightMm,crossTies,tieStationsMm:stationsMm.length ? stationsMm : undefined,
+          basis:col.ruleChecks.some(rule=>rule.ruleId==='IS13920-COL-CONFINEMENT') ? 'DUCTILE' : 'ORDINARY_GRAVITY',
+          outerHoop:{
+            minXMm:layout.clearCoverMm+tieDia/2,maxXMm:col.widthMm-layout.clearCoverMm-tieDia/2,
+            minYMm:layout.clearCoverMm+tieDia/2,maxYMm:col.depthMm-layout.clearCoverMm-tieDia/2,
+          },
+        }),
         cutLengthPerSetMm: cutPerSetMm,
         legsAlongWidth:2+layout.intermediateBarsPerDepthFace,
         legsAlongDepth:2+layout.intermediateBarsPerWidthFace,

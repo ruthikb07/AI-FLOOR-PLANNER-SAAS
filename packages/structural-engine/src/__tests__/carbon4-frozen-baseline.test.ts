@@ -93,12 +93,14 @@ describe.skipIf(!existsSync(path.join(frozenDir, 'manifest.json')))(
         ),
       ).toBe(true);
 
-      expect(beamFails).toBe(275);
-      expect(colFails).toBe(80);
+      // Frozen force envelope, evaluated with the current signed cage checks.
+      // The historical Phase 7 assessment is preserved in its archived evidence.
+      expect(beamFails).toBe(303);
+      expect(colFails).toBe(65);
       expect(driftFails).toBe(6);
-      expect(majorOrCritical.length).toBe(361);
-      expect(colC23.biaxialInteractionRatio).toBe(184.744);
-      expect(worstBeam.maxUtilization).toBe(4.15);
+      expect(majorOrCritical.length).toBe(374);
+      expect(colC23.biaxialInteractionRatio).toBe(151.502);
+      expect(worstBeam.maxUtilization).toBe(4.668);
       expect(raft.footings[0]!.maxSoilPressureKPa).toBeCloseTo(75.52, 2);
       expect(raft.footings[0]!.grossMaxSoilPressureKPa).toBeCloseTo(108.82, 2);
 

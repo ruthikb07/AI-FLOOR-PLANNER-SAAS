@@ -59,6 +59,8 @@ for (const scenario of ['sections','longitudinal','links','column','combined'] a
   if(scenario==='links') await page.getByLabel('Link spacing increment').fill('50');
   if (soffitLimit) {
     await page.getByLabel('Maximum permitted beam width').fill('350');
+    await page.getByLabel('Reviewed minimum parking clear height').fill('2750');
+    await page.getByLabel('Architectural clearance review reference').fill('Synthetic parking clearance review');
     await page.getByLabel('Beam with reviewed soffit limit').selectOption(soffitLimit.physicalMemberId);
     await page.getByLabel('Minimum soffit elevation').fill(String(soffitLimit.minimumElevationMm));
   }
@@ -71,6 +73,10 @@ for (const scenario of ['sections','longitudinal','links','column','combined'] a
   if(fixed) expect(result.trials[result.receipt.trial.selectedIndex]).toMatchObject({alternative:{longitudinal:'LONGITUDINAL_BARS',links:'TRANSVERSE_LINKS',column:'COLUMN_PERIMETER_CAGE',combined:'COORDINATED_REINFORCEMENT'}[scenario],addedBeamVolumeM3:0,qualified:true});
   else {
     await expect(page.getByText('Trials below the reviewed soffit limit')).toBeVisible();
+    await expect(page.getByText('Architectural clearance results')).toBeVisible();
+    expect(result.trials.find((item:{alternative:string})=>item.alternative==='MAX_DEPTH')?.architectureClearance).toMatchObject({
+      status:'FAILED',checks:expect.arrayContaining([expect.objectContaining({kind:'PARKING_HEIGHT',actualClearHeightMm:2550,minimumClearHeightMm:2750,status:'FAILED'})]),
+    });
     expect(result.trials.filter((item:{qualified:boolean})=>item.qualified)).toHaveLength(2);
   }
   if(scenario==='links' || scenario==='combined') await expect(page.getByText(/links at \d+ mm/).first()).toBeVisible();
